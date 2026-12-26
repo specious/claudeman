@@ -1,0 +1,100 @@
+name: Release
+
+# A v* tag publishes a release. Run by hand, it builds the same archives and
+# publishes nothing: a rehearsal before tagging.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Before any building: the tag and Cargo.toml must name the same version.
+  version:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+  build:
+    needs: version
+    if: ${{ !failure() && !cancelled() }}
+    strategy:
+      matrix:
+        include:
+          # musl gives a static binary, which runs on any distribution.
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} --no-self-update
+      - run: rustup default stable
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # No version in the name, so that the README can link to the latest one.
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="claudeman-$TARGET"
+          mkdir "$name"
+          cp README.md LICENSE "$name/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/$TARGET/release/claudeman.exe" "$name/"
+            7z a "$name.zip" "$name"
+          else
+            cp "target/$TARGET/release/claudeman" "$name/"
+            tar czf "$name.tar.gz" "$name"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            claudeman-*.tar.gz
+            claudeman-*.zip
+          if-no-files-found: error
+
+  # Publishes only for a tag, and only once every system has built.
+  publish:
+    needs: [version, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum claudeman-* > SHA256SUMS)
+          # The backticks are Markdown.
+          # shellcheck disable=SC2016
+          gh release create "$TAG" dist/* \
+            --verify-tag \
+            --title "claudeman $TAG" \
+            --notes 'If macOS refuses to run it: `xattr -d com.apple.quarantine claudeman`' \
+            --generate-notes

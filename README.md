@@ -8,7 +8,26 @@ Read any session as a conversation, search all of them at once, export one as a 
 
 ## Install
 
-With [Rust](https://rustup.rs) 1.88 or newer:
+Download the latest release:
+
+| System | Archive |
+|---|---|
+| macOS, Apple silicon | [claudeman-aarch64-apple-darwin.tar.gz](https://github.com/specious/claudeman/releases/latest/download/claudeman-aarch64-apple-darwin.tar.gz) |
+| macOS, Intel | [claudeman-x86_64-apple-darwin.tar.gz](https://github.com/specious/claudeman/releases/latest/download/claudeman-x86_64-apple-darwin.tar.gz) |
+| Linux, x86-64 | [claudeman-x86_64-unknown-linux-musl.tar.gz](https://github.com/specious/claudeman/releases/latest/download/claudeman-x86_64-unknown-linux-musl.tar.gz) |
+| Linux, ARM64 | [claudeman-aarch64-unknown-linux-musl.tar.gz](https://github.com/specious/claudeman/releases/latest/download/claudeman-aarch64-unknown-linux-musl.tar.gz) |
+| Windows, x86-64 | [claudeman-x86_64-pc-windows-msvc.zip](https://github.com/specious/claudeman/releases/latest/download/claudeman-x86_64-pc-windows-msvc.zip) |
+
+Each holds the one program; put it anywhere on your `PATH`. On a Mac with Apple silicon, for example, next to `claude` itself:
+
+```sh
+curl -L https://github.com/specious/claudeman/releases/latest/download/claudeman-aarch64-apple-darwin.tar.gz | tar xz
+mv claudeman-aarch64-apple-darwin/claudeman ~/.local/bin/
+```
+
+The Linux builds are static and run on any distribution. [SHA256SUMS](https://github.com/specious/claudeman/releases/latest/download/SHA256SUMS) lists the checksums. If macOS refuses to run a copy downloaded with a browser, `xattr -d com.apple.quarantine claudeman` lifts that.
+
+Or build it, with [Rust](https://rustup.rs) 1.88 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/specious/claudeman
@@ -135,6 +154,8 @@ bun scripts/screenshots.js           # retake docs/ (tmux, Chrome, libwebp, opti
 bun scripts/demo-home.js <dir>       # that made-up home, to try things on
 bun scripts/sync-obsession.js        # retake themes and styles from ../obsession
 ```
+
+To release, push a `v*` tag that matches the version in `Cargo.toml`. The Release workflow, run by hand with no tag, builds every archive without publishing anything.
 
 The formats Claude Code writes are not documented and change between releases. A record claudeman doesn't recognise is skipped, so if something is missing from a session, `e` shows the file itself.
 

@@ -121,7 +121,7 @@ The `XDG_*` variables are honoured, and `CLAUDEMAN_HOME` puts all three in one p
 
 ## Platforms
 
-Developed and used on macOS. The code type-checks and lints for Linux and Windows but has not been run on either; reports are welcome.
+Developed and used on macOS. GitHub Actions runs the tests, which drive the interface on an in-memory terminal, on Linux, macOS and Windows, and drives the program in a real terminal on Linux and macOS. Nobody has yet used it by hand on Linux or Windows; reports are welcome.
 
 For colour, claudeman reads `COLORTERM`. If it guesses wrong, set `CLAUDEMAN_COLOR` to `truecolor` or `256`.
 

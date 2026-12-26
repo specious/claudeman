@@ -1,0 +1,25 @@
+# What `cargo deny check` holds dependencies to. The Audit workflow runs it
+# weekly and whenever they change.
+
+[graph]
+# The systems released binaries are built for.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+unmaintained = "workspace"
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Zlib", "Unicode-3.0", "ISC"]
+
+[bans]
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

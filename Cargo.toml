@@ -1,0 +1,33 @@
+[package]
+name = "claudeman"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Browse, export and tidy what Claude Code keeps on disk"
+repository = "https://github.com/specious/claudeman"
+license = "ISC"
+keywords = ["claude", "claude-code", "tui", "sessions"]
+categories = ["command-line-utilities"]
+exclude = [".github", "docs"]
+
+[dependencies]
+jiff = "1.1"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+rayon = "1.12.0"
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value", "preserve_order"] }
+unicode-width = "0.2.3"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.192"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+# A small binary: it is downloaded more often than it is built.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

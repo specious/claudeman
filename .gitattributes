@@ -1,0 +1,2 @@
+# Keep LF everywhere: files built into the program must not differ by system.
+* text=auto eol=lf

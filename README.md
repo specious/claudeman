@@ -4,6 +4,8 @@ A terminal interface for everything [Claude Code](https://code.claude.com) keeps
 
 Read any session as a conversation, search all of them at once, export one as a web page, edit memory in your own editor, and see what is taking up space. The themes come from [obsession](#claudeman-and-obsession), a session viewer that runs in the browser, and it starts in Claude Web.
 
+![claudeman over a made-up freelancer's home: projects, a session with its diffs, a search across all of them, settings, memory, statistics and themes](docs/tour.webp)
+
 ## Install
 
 With [Rust](https://rustup.rs) 1.88 or newer:
@@ -28,6 +30,8 @@ Then run `claudeman`. Press `?` for the keys.
 | `8` | trash | What you deleted here, until you empty it |
 
 In a session, tool calls and results are folded until opened, diffs have line numbers, and `l` goes into a subagent's own transcript. `F` follows a session that is still running.
+
+![A session in claudeman, with two edits and a new test shown as diffs](docs/session.png)
 
 ## Keys
 
@@ -74,6 +78,8 @@ claudeman --dir /path/to/.claude ls          # some other Claude directory
 ## Exports
 
 One self-contained file, styled like an obsession export, with the theme you chose selected and the others a click away. It is made from the stored session rather than from `/export`, so markdown, whole tool calls, diffs, images and subagent transcripts are all there.
+
+![A session exported to a web page](docs/export.png)
 
 A session holds everything Claude read and ran. By default the export leaves out what it recognises as a credential, private keys, the contents of files such as `.env`, and your home directory's path. That is pattern matching and will not catch everything: **read an export before you share it.**
 
@@ -124,6 +130,9 @@ For colour, claudeman reads `COLORTERM`. If it guesses wrong, set `CLAUDEMAN_COL
 ```sh
 cargo test
 cargo clippy --all-targets
+bun scripts/screenshots.js --check   # drive the interface in tmux over a made-up home
+bun scripts/screenshots.js           # retake docs/ (tmux, Chrome, libwebp, optipng)
+bun scripts/demo-home.js <dir>       # that made-up home, to try things on
 bun scripts/sync-obsession.js        # retake themes and styles from ../obsession
 ```
 

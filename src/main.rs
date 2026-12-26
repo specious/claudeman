@@ -1,22 +1,41 @@
-//! claudeman: what Claude Code keeps on disk.
+//! claudeman: everything Claude Code keeps on disk, in one terminal interface.
 
 mod export;
+mod external;
+mod library;
 mod paths;
 mod scan;
+mod search;
 mod secrets;
+mod stats;
 mod theme;
 mod transcript;
+mod trash;
+mod ui;
 mod util;
 
-use paths::Env;
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Stdout, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
+
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
+    KeyEventKind, KeyModifiers,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+
+use paths::Env;
+use ui::{App, External};
 
 const USAGE: &str = "claudeman: browse what Claude Code keeps on disk
 
 usage:
+  claudeman [options]                     the terminal interface
   claudeman ls [options]                  list sessions
   claudeman export <session> [options]    write a session as HTML
                                           <session> is an id, its start, or a .jsonl path
@@ -35,7 +54,9 @@ options:
   -V, --version     the version
 
 environment:
-  CLAUDEMAN_HOME       keep claudeman's own cache here
+  VISUAL, EDITOR       the editor for e
+  CLAUDEMAN_COLOR      truecolor or 256, if the guess is wrong
+  CLAUDEMAN_HOME       keep claudeman's own config, cache and trash here
 ";
 
 #[derive(Default)]
@@ -151,6 +172,124 @@ fn export_command(env: &Env, args: &Args, wanted: &str) -> Result<(), String> {
     Ok(())
 }
 
+type Screen = Terminal<CrosstermBackend<Stdout>>;
+
+fn enter(mouse: bool) -> io::Result<()> {
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    if mouse {
+        execute!(io::stdout(), EnableMouseCapture)?;
+    }
+    Ok(())
+}
+
+fn leave() {
+    // One at a time: Windows refuses to turn off a mouse it never turned on,
+    // and that must not leave the screen behind.
+    let _ = execute!(io::stdout(), DisableMouseCapture);
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), ratatui::crossterm::cursor::Show);
+}
+
+fn run_external(request: External) -> io::Result<()> {
+    match request {
+        External::Edit { path, line, read_only } => external::edit(&path, line, read_only),
+        External::Resume { id, cwd, config } => external::resume(config.as_deref(), &id, cwd.as_deref()),
+    }
+}
+
+fn run(terminal: &mut Screen, app: &mut App) -> io::Result<()> {
+    let mut dirty = true;
+    let mut mouse = app.mouse;
+    while !app.quit {
+        dirty |= app.poll();
+        if let Some(request) = app.request.take() {
+            leave();
+            let resumed = matches!(request, External::Resume { .. });
+            let result = run_external(request);
+            enter(app.mouse)?;
+            terminal.clear()?;
+            app.after_external(resumed, result);
+            dirty = true;
+        }
+        if app.mouse != mouse {
+            mouse = app.mouse;
+            if mouse {
+                execute!(io::stdout(), EnableMouseCapture)?;
+            } else {
+                execute!(io::stdout(), DisableMouseCapture)?;
+            }
+        }
+        if app.redraw {
+            app.redraw = false;
+            terminal.clear()?;
+            dirty = true;
+        }
+        if dirty {
+            terminal.draw(|frame| app.draw(frame))?;
+            dirty = false;
+        }
+        // Wake often while work is coming in, seldom when idle.
+        let wait = Duration::from_millis(if app.busy() { 30 } else { 120 });
+        if event::poll(wait)? {
+            // Take everything that is queued before drawing again, so holding a
+            // key down does not fall behind.
+            loop {
+                let event = event::read()?;
+                if cfg!(unix)
+                    && let Event::Key(k) = &event
+                    && k.kind == KeyEventKind::Press
+                    && k.code == KeyCode::Char('z')
+                    && k.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    suspend(app.mouse)?;
+                    terminal.clear()?;
+                } else {
+                    app.on_event(event);
+                }
+                dirty = true;
+                if app.request.is_some() || app.quit || !event::poll(Duration::ZERO)? {
+                    break;
+                }
+                // Draw between keys so that paging sizes are current.
+                terminal.draw(|frame| app.draw(frame))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn suspend(mouse: bool) -> io::Result<()> {
+    leave();
+    unsafe { libc::raise(libc::SIGTSTP) };
+    enter(mouse)
+}
+
+#[cfg(not(unix))]
+fn suspend(_mouse: bool) -> io::Result<()> {
+    Ok(())
+}
+
+fn interface(env: Env, theme: Option<&str>) -> io::Result<()> {
+    let mut app = App::new(env, theme);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // A panic on a worker thread must not wreck the screen of the one drawing.
+        if std::thread::current().name() == Some("main") {
+            leave();
+            previous(info);
+        }
+    }));
+    let result = enter(app.mouse)
+        .and_then(|()| Terminal::new(CrosstermBackend::new(io::stdout())))
+        .and_then(|mut terminal| run(&mut terminal, &mut app));
+    leave();
+    result
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(Some(args)) => args,
@@ -170,8 +309,12 @@ fn main() -> ExitCode {
     let command: Vec<&str> = args.command.iter().map(String::as_str).collect();
     let result = match command.as_slice() {
         [] => {
-            let _ = write!(io::stdout(), "{USAGE}");
-            Ok(())
+            use io::IsTerminal;
+            if !io::stdout().is_terminal() {
+                Err("the interface needs a terminal; try `claudeman ls`".to_string())
+            } else {
+                interface(env, args.theme.as_deref()).map_err(|e| e.to_string())
+            }
         }
         ["ls"] => list(&env).map_err(|e| e.to_string()),
         ["export", session] => export_command(&env, &args, session),

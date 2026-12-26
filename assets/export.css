@@ -1,0 +1,159 @@
+/* claudeman's additions to obsession's stylesheet, for what a stored session
+   holds that an /export never did: markdown, whole tool calls, thinking, images
+   and subagents. */
+
+.topbar-x {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 var(--gutter);
+  min-height: 48px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-ui);
+  font-size: 13px;
+}
+.topbar-x .topbar-brand { margin-right: auto; }
+.topbar-x .topbar-brand > b { font-weight: 600; }
+.topbar-x .topbar-btn[aria-pressed="false"] { opacity: 0.5; }
+
+/* ---- markdown ---- */
+
+.md { white-space: normal; word-break: break-word; min-width: 0; }
+.md > * + * { margin-top: 10px; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+  line-height: 1.3;
+  color: var(--fg);
+  font-weight: 700;
+}
+.md h1 { font-size: 1.45em; }
+.md h2 { font-size: 1.25em; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+.md h3 { font-size: 1.1em; color: var(--user-accent); }
+.md h4, .md h5, .md h6 { color: var(--fg-2); }
+.md > h1 ~ h2, .md > p + h2, .md > p + h3 { margin-top: 18px; }
+.md ul, .md ol { padding-left: 24px; }
+.md li + li { margin-top: 3px; }
+.md li > ul, .md li > ol, .md li > p + p { margin-top: 3px; }
+.md li::marker { color: var(--fg-3); }
+.md a, .user-content a { color: var(--user-accent); text-underline-offset: 2px; }
+.md strong { color: var(--fg); font-weight: 700; }
+.md hr { border: none; border-top: 1px solid var(--border-2); }
+.md blockquote { padding-left: 12px; border-left: 3px solid var(--border-2); color: var(--fg-2); }
+.md pre {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  overflow-x: auto;
+  white-space: pre;
+  word-break: normal;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.md pre code {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--code-fg);
+  font-weight: 400;
+}
+.md .table-wrap { overflow-x: auto; }
+.md table { border-collapse: collapse; font-size: 13px; }
+.md th, .md td { border: 1px solid var(--border-2); padding: 4px 10px; text-align: left; vertical-align: top; }
+.md th { background: var(--bg-2); color: var(--fg); }
+
+/* ---- details ---- */
+
+details > summary {
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+details > summary::-webkit-details-marker { display: none; }
+details > summary::after { content: ' ▸'; color: var(--fg-3); }
+details[open] > summary::after { content: ' ▾'; }
+details > summary:hover { filter: brightness(1.25); }
+
+.tool-fold > summary { font-size: 12px; color: var(--result-accent); }
+.tool-fold > summary::before { content: '⎿ '; opacity: 0.6; }
+.tool-fold > summary .dim, .dim { color: var(--fg-3); }
+.tool-fold[open] > summary { margin-bottom: 4px; }
+.tool-fold.error > summary, .tool-output.error { color: var(--removed-fg); }
+.tool-output.error { border-left-color: var(--removed-fg); }
+.tool-output, .tool-input { max-height: 70vh; overflow: auto; }
+.tool-input {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--code-fg);
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+}
+.diff-stat { font-size: 12px; font-weight: 400; margin-left: 8px; }
+.diff-stat .a { color: var(--added-fg); }
+.diff-stat .r { color: var(--removed-fg); }
+
+.turn-thinking { display: block; }
+.turn-thinking > summary { padding-left: 32px; }
+.thinking-text { padding: 8px 0 0 32px; color: var(--thinking); font-size: 12.5px; }
+.thinking-text strong { color: inherit; }
+.assistant-block.block-thinking { display: block; }
+
+.summary-fold { padding: 12px 0; border-bottom: 1px solid var(--border); }
+.summary-fold > summary { color: var(--fg-3); font-size: 12px; }
+.summary-fold > .md { margin-top: 10px; color: var(--fg-2); }
+
+.subagent {
+  margin-top: 8px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  padding: 6px 12px;
+}
+.subagent > summary { color: var(--tool-accent); font-size: 12px; }
+.subagent .session { max-width: none; }
+.subagent[open] > summary { border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+
+.session-image {
+  display: block;
+  max-width: min(100%, 720px);
+  height: auto;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.turn-notice.error .turn-body, .turn-notice.error .turn-icon { color: var(--removed-fg); }
+.header-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.header-facts b { color: var(--fg-2); font-weight: 600; }
+
+.hide-thinking .turn-thinking, .hide-thinking .block-thinking { display: none; }
+.hide-tools .block-tool { display: none; }
+
+.theme-wrap { position: relative; }
+.theme-wrap .theme-menu { display: none; max-height: 70vh; overflow-y: auto; }
+.theme-wrap .theme-menu.open { display: block; }
+.theme-wrap .theme-option { width: 100%; border: none; background: transparent; text-align: left; }
+.theme-wrap .theme-option:hover { background: var(--bg-hover); }
+.kbd-overlay[hidden] { display: none; }
+
+@media (max-width: 640px) {
+  .topbar-x .wide { display: none; }
+}
+@media print {
+  .topbar-x { display: none; }
+  .tool-output, .tool-input { max-height: none; }
+}

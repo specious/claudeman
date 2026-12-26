@@ -1,0 +1,134 @@
+# claudeman
+
+A terminal interface for everything [Claude Code](https://code.claude.com) keeps on your disk: projects, sessions, memory, settings, prompt history, caches and logs.
+
+Read any session as a conversation, search all of them at once, export one as a web page, edit memory in your own editor, and see what is taking up space. The themes come from [obsession](#claudeman-and-obsession), a session viewer that runs in the browser, and it starts in Claude Web.
+
+## Install
+
+With [Rust](https://rustup.rs) 1.88 or newer:
+
+```sh
+cargo install --locked --git https://github.com/specious/claudeman
+```
+
+Then run `claudeman`. Press `?` for the keys.
+
+## Views
+
+| | View | What is in it |
+|---|---|---|
+| `1` | projects | Every directory you have worked in, its sessions, and a preview of the selected one |
+| `2` | sessions | All sessions together: sort by date, size, tokens, cost or name |
+| `3` | memory | Auto memory, `CLAUDE.md` files and rules, everywhere they live |
+| `4` | config | Settings, commands, agents, skills, hooks, plans and plugin records, yours and each project's |
+| `5` | files | The raw tree, with sizes, previews and notes on what the entries are for |
+| `6` | history | Every prompt you have typed; `↵` opens its session at that point |
+| `7` | stats | Disk use, tokens by model, activity calendar, busiest hours, tools |
+| `8` | trash | What you deleted here, until you empty it |
+
+In a session, tool calls and results are folded until opened, diffs have line numbers, and `l` goes into a subagent's own transcript. `F` follows a session that is still running.
+
+## Keys
+
+They follow vim where vim has an answer.
+
+| Key | Does |
+|---|---|
+| `j` `k` `h` `l` | Move; `h` and `l` go between panes and folders |
+| `gg` `G` `^d` `^u` `^f` `^b` | Top, bottom, half page, page |
+| `↵` | Open |
+| `1`–`8` `tab` | Switch view |
+| `/` | Filter the list (in files, find anywhere); find inside a session, then `n` `N` |
+| `S` | Search the text of every session and memory file (regular expressions; a capital makes it case-sensitive) |
+| `s` `r` | Sort by the next measure; reverse |
+| `{` `}` `K` `J` | Previous and next prompt; previous and next block |
+| `↵` `za` `zR` `zM` `a` | Fold or open one block, or all |
+| `T` | Show or hide thinking |
+| `e` | Edit in `$VISUAL` or `$EDITOR` (transcripts open read-only) |
+| `x` | Export a session to HTML |
+| `d` | Delete, after asking |
+| `u` `X` | Undo a delete; empty the trash, in its view |
+| `space` | Mark several sessions |
+| `c` | Resume the session in `claude` |
+| `y` `Y` | Copy a path or block; copy the resume command (for PowerShell on Windows) |
+| `o` `O` | Reveal in the file manager; open |
+| `t` `[` `]` | Choose a theme; previous, next |
+| `M` | Show values that look like secrets |
+| `R` | Reload |
+| `:` | Commands: `theme nord`, `grep …`, `mouse off`, `q` |
+
+With the mouse, a click selects, a second click opens or folds, and the wheel scrolls without moving the selection; the next key brings the view back to it. `:mouse off` gives text selection back to your terminal.
+
+## Without the interface
+
+```sh
+claudeman ls                                 # every session: id, date, size, project, title
+claudeman export 3f2a9c                      # one session, by the start of its id
+claudeman export 3f2a9c --theme nord -o out.html --no-thinking
+claudeman --dir /path/to/.claude ls          # some other Claude directory
+```
+
+`claudeman --help` lists all the options.
+
+## Exports
+
+One self-contained file, styled like an obsession export, with the theme you chose selected and the others a click away. It is made from the stored session rather than from `/export`, so markdown, whole tool calls, diffs, images and subagent transcripts are all there.
+
+A session holds everything Claude read and ran. By default the export leaves out what it recognises as a credential, private keys, the contents of files such as `.env`, and your home directory's path. That is pattern matching and will not catch everything: **read an export before you share it.**
+
+## claudeman and obsession
+
+[obsession](https://github.com/specious/obsession) is a separate project by the same author: a session viewer that is a [web page](https://specious.github.io/obsession/). Run `/export` in Claude Code, drop the file it writes onto the page, and the session reads as a conversation, which you can save as one HTML file to hand to someone. There is nothing to install and nothing is uploaded.
+
+| | obsession | claudeman |
+|---|---|---|
+| Runs in | a web browser | your terminal |
+| Reads | a file that `/export` wrote | the files Claude Code keeps on your disk |
+| Covers | one session at a time | every project and session, with memory, settings, history and caches |
+| Shows | what your terminal drew, folded runs still folded | what the session file records |
+| Is for | reading and sharing a session | finding, reading, tidying and exporting your own |
+
+Use obsession for a `/export` file, such as one somebody sent you, or on a machine where you don't want to install anything. Use claudeman for the sessions on the machine in front of you.
+
+## What it changes on disk
+
+Browsing changes nothing under your Claude directory. It is written to only when you:
+
+- **edit** a file in your editor;
+- **delete**: the files move to claudeman's trash, and `u` puts them back. `P` deletes outright instead. A running session is refused. The trash takes up space until you empty it (`X` in the trash view);
+- **remove prompts** from `history.jsonl` as part of a delete, which is off unless you turn it on with `h`;
+- **resume** a session, which runs `claude`.
+
+claudeman keeps its own settings, a cache of session summaries (which holds titles and prompts, readable only by you) and the trash in:
+
+| | Settings | Cache | Trash |
+|---|---|---|---|
+| macOS, Linux | `~/.config/claudeman` | `~/.cache/claudeman` | `~/.local/share/claudeman/trash` |
+| Windows | `%APPDATA%\claudeman` | `%LOCALAPPDATA%\claudeman\cache` | `%LOCALAPPDATA%\claudeman\trash` |
+
+The `XDG_*` variables are honoured, and `CLAUDEMAN_HOME` puts all three in one place.
+
+## Where it looks
+
+`$CLAUDE_CONFIG_DIR` if set, otherwise `~/.claude` (and `~/.config/claude` if it has sessions). The files view also shows, where they exist, `~/.claude.json`, the MCP log cache, native installer files, managed settings, temporary session files, the desktop app's data, and from inside WSL the Windows-side directory.
+
+## Platforms
+
+Developed and used on macOS. The code type-checks and lints for Linux and Windows but has not been run on either; reports are welcome.
+
+For colour, claudeman reads `COLORTERM`. If it guesses wrong, set `CLAUDEMAN_COLOR` to `truecolor` or `256`.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets
+bun scripts/sync-obsession.js        # retake themes and styles from ../obsession
+```
+
+The formats Claude Code writes are not documented and change between releases. A record claudeman doesn't recognise is skipped, so if something is missing from a session, `e` shows the file itself.
+
+## License
+
+[ISC](LICENSE)

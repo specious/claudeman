@@ -58,6 +58,30 @@ pub fn pattern(query: &str) -> Option<Regex> {
     build(query).or_else(|_| build(&regex::escape(query))).ok()
 }
 
+/// What a line must match if anything in it does, as it is written in the file.
+/// Most lines match nowhere, which this shows without parsing them. None when
+/// that cannot be told from the query.
+fn sieve(query: &str, regex: &Regex) -> Option<Regex> {
+    // A query that is not a valid pattern is searched for as written.
+    let literal = regex.as_str() != query;
+    if !literal && query.contains(['\\', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$']) {
+        return None;
+    }
+    let mut written = String::new();
+    for c in query.chars() {
+        match c {
+            // Any one character, which the file may hold as an escape.
+            '.' if !literal => written.push_str(".{1,6}"),
+            '"' => written.push_str(r#"\\""#),
+            '\\' => written.push_str(r"\\\\"),
+            c if c.is_control() => return None,
+            c => written.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    let exact = query.chars().any(char::is_uppercase);
+    RegexBuilder::new(&written).case_insensitive(!exact).size_limit(1 << 22).build().ok()
+}
+
 fn snippet(text: &str, start: usize, end: usize) -> (String, String, String) {
     let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
     let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
@@ -117,7 +141,12 @@ fn texts(record: &Value) -> Vec<(&'static str, String)> {
     out
 }
 
-fn search_file(target: &Target, regex: &Regex, current: &dyn Fn() -> bool) -> io::Result<Vec<Hit>> {
+fn search_file(
+    target: &Target,
+    regex: &Regex,
+    sieve: Option<&Regex>,
+    current: &dyn Fn() -> bool,
+) -> io::Result<Vec<Hit>> {
     let mut hits = Vec::new();
     let hit = |uuid: &str, line: usize, ts: i64, role: &'static str, text: &str, hits: &mut Vec<Hit>| {
         if let Some(m) = regex.find(text).filter(|m| !m.is_empty()) {
@@ -137,7 +166,6 @@ fn search_file(target: &Target, regex: &Regex, current: &dyn Fn() -> bool) -> io
     }
     // A file is read to its end for its newest matches, unless the search is
     // given up on.
-    let plain = regex.as_str().bytes().all(|b| b.is_ascii_alphanumeric() || b" _-".contains(&b));
     let mut read = 0usize;
     let mut given_up = false;
     scan::each_line(&target.path, |number, line| {
@@ -146,9 +174,7 @@ fn search_file(target: &Target, regex: &Regex, current: &dyn Fn() -> bool) -> io
         if given_up {
             return;
         }
-        // Most lines match nowhere, which shows without parsing them: plain
-        // words are never written as JSON escapes.
-        if plain && !regex.is_match(line) {
+        if sieve.is_some_and(|s| !s.is_match(line)) {
             return;
         }
         let Ok(record) = serde_json::from_str::<Value>(line) else { return };
@@ -171,12 +197,20 @@ fn search_file(target: &Target, regex: &Regex, current: &dyn Fn() -> bool) -> io
 
 /// Search in the background. A newer search bumps `generation`, and this one
 /// stops.
-pub fn run(targets: Vec<Target>, regex: Regex, generation: Arc<AtomicUsize>, mine: usize, out: Sender<Found>) {
+pub fn run(
+    targets: Vec<Target>,
+    query: &str,
+    regex: Regex,
+    generation: Arc<AtomicUsize>,
+    mine: usize,
+    out: Sender<Found>,
+) {
+    let sieve = sieve(query, &regex);
     std::thread::spawn(move || {
         let current = || generation.load(Ordering::Relaxed) == mine;
         targets.par_iter().for_each_with(out.clone(), |out, target| {
             if current() {
-                let hits = search_file(target, &regex, &current).unwrap_or_default();
+                let hits = search_file(target, &regex, sieve.as_ref(), &current).unwrap_or_default();
                 if !hits.is_empty() {
                     let _ = out.send(Found::Hits(mine, hits));
                 }
@@ -197,5 +231,29 @@ mod tests {
         assert!(pattern("foo(").unwrap().is_match("call foo(1)"));
         let (before, found, after) = snippet("one\ntwo three four\nfive", 8, 13);
         assert_eq!((before.as_str(), found.as_str(), after.as_str()), ("two ", "three", " four"));
+    }
+
+    #[test]
+    fn what_is_sieved_out_could_not_have_matched() {
+        // Each text as a session file holds it.
+        let line = |text: &str| serde_json::json!({ "content": text }).to_string();
+        for (query, text) in [
+            ("src/main.rs", "open src/main.rs"),
+            ("main.rs", r#"main"rs"#),
+            ("a.b", "a\tb"),
+            (r#"say "when""#, r#"they say "when" often"#),
+            ("fn run(", "pub fn run() {}"),
+            ("Ünï", "an Ünï code"),
+        ] {
+            let regex = pattern(query).unwrap();
+            assert!(regex.is_match(text), "{query}");
+            let sieve = sieve(query, &regex).unwrap();
+            assert!(sieve.is_match(&line(text)), "{query}: {sieve}");
+            assert!(!sieve.is_match(&line("nothing of the sort")), "{query}");
+        }
+        // A pattern's own workings cannot be told from a line as written.
+        for query in ["a|b", "colou?r", "^start", r"\bword\b"] {
+            assert!(sieve(query, &pattern(query).unwrap()).is_none(), "{query}");
+        }
     }
 }

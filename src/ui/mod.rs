@@ -1172,7 +1172,7 @@ impl App {
             .collect();
         targets.extend(self.memory.iter().map(|i| search::Target { path: i.path.clone(), transcript: false }));
         let (tx, rx) = channel();
-        search::run(targets, regex, self.generation.clone(), mine, tx);
+        search::run(targets, &query, regex, self.generation.clone(), mine, tx);
         let forward = self.tx.clone();
         std::thread::spawn(move || {
             for found in rx {

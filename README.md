@@ -61,6 +61,7 @@ They follow vim where vim has an answer.
 | `j` `k` `h` `l` | Move; `h` and `l` go between panes and folders |
 | `gg` `G` `^d` `^u` `^f` `^b` | Top, bottom, half page, page |
 | `↵` | Open |
+| `q` `Esc` | Back out of a session or a search; `q` quits from a list |
 | `1`–`8` `tab` | Switch view |
 | `/` | Filter the list (in files, find anywhere); find inside a session, then `n` `N` |
 | `S` | Search the text of every session and memory file (regular expressions; a capital makes it case-sensitive) |
@@ -92,9 +93,9 @@ Click an underlined value, such as a session's id or directory, to copy it. Drag
 
 Where the text goes:
 
-- **Inside tmux** (3.2 or newer) it goes to tmux's paste buffer, and tmux sends it to the terminal you are attached from, which may be on another machine. This needs tmux's `set-clipboard` to be `external`, the default, or `on`.
-- **Otherwise**, to this machine's clipboard.
+- **Inside tmux** (3.2 or newer) it goes to tmux's paste buffer, and tmux sends it to the terminal you are attached from, which may be on another machine. This needs tmux's `set-clipboard` to be `external`, the default, or `on`. Unless `SSH_CONNECTION` is set, this machine's clipboard gets it too.
 - **Over SSH** without tmux, your terminal is asked to take it (OSC 52), which most do; some need it allowed.
+- **Otherwise** it goes to this machine's clipboard. On Linux that takes `wl-copy`, `xclip` or `xsel`; with none of them your terminal is asked, as over SSH.
 
 ## Without the interface
 
@@ -134,7 +135,7 @@ Use obsession for a `/export` file, such as one somebody sent you, or on a machi
 Browsing changes nothing under your Claude directory. It is written to only when you:
 
 - **edit** a file in your editor;
-- **write** a copy of something with `w`, to a path under it that you type;
+- **write** a copy of something with `w`, to a path under it that you type. It asks before writing over a file, and will not write over a session, `.claude.json` or `.credentials.json`;
 - **delete**: the files move to claudeman's trash, and `u` puts them back. `P` deletes outright instead. A running session is refused. The trash takes up space until you empty it (`X` in the trash view);
 - **remove prompts** from `history.jsonl` as part of a delete, which is off unless you turn it on with `h`;
 - **resume** a session, which runs `claude`.

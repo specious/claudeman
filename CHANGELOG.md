@@ -22,7 +22,7 @@ its release on GitHub.
 
 ### Fixed
 
-- Copying inside tmux could report success and reach no clipboard: with tmux's default `set-clipboard external`, whenever the tmux server had `SSH_CONNECTION` set. claudeman now hands the text to tmux, which sends it to the terminal you are attached from.
+- Copying inside tmux could report success and reach no clipboard: with tmux's default `set-clipboard external`, whenever the tmux server had `SSH_CONNECTION` set. claudeman now hands the text to tmux (3.2 or newer), which sends it to the terminal you are attached from.
 
 ### Lighter and faster
 

@@ -21,3 +21,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # A week's run says nothing that the next one does not, so once one passes, the
+  # earlier scheduled runs that passed are removed from the history. Failures stay.
+  prune:
+    needs: deny
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # This run is still in progress, so it is not among those listed.
+          gh run list --workflow audit.yml --event schedule --status success \
+            --limit 100 --json databaseId --jq '.[].databaseId' |
+            while read -r id; do gh run delete "$id"; done

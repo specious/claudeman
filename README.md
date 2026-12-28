@@ -39,16 +39,16 @@ Then run `claudeman`. Press `?` for the keys.
 
 | | View | What is in it |
 |---|---|---|
-| `1` | projects | Every directory you have worked in, its sessions, and a preview of the selected one |
+| `1` | projects | Every directory you have worked in, with how many memory files and sessions each has, its sessions, and a preview of the selected one |
 | `2` | sessions | All sessions together: sort by date, size, tokens, cost or name |
 | `3` | memory | Auto memory, `CLAUDE.md` files and rules, everywhere they live |
 | `4` | config | Settings, commands, agents, skills, hooks, plans and plugin records, yours and each project's |
 | `5` | files | The raw tree, with sizes, previews and notes on what the entries are for |
-| `6` | history | Every prompt you have typed; `↵` opens its session at that point |
+| `6` | history | Every prompt you have typed, with Claude's reply beside it; `↵` opens its session at that point |
 | `7` | stats | Disk use, tokens by model, activity calendar, busiest hours, tools |
 | `8` | trash | What you deleted here, until you empty it |
 
-In a session, tool calls and results are folded until opened, diffs have line numbers, and `l` goes into a subagent's own transcript. `F` follows a session that is still running.
+A session takes the whole screen. In it, tool calls and results are folded until opened, diffs have line numbers, and `l` goes into a subagent's own transcript. `F` follows a session that is still running.
 
 ![A session in claudeman, with two edits and a new test shown as diffs](docs/session.png)
 
@@ -74,14 +74,27 @@ They follow vim where vim has an answer.
 | `u` `X` | Undo a delete; empty the trash, in its view |
 | `space` | Mark several sessions |
 | `c` | Resume the session in `claude` |
-| `y` `Y` | Copy a path or block; copy the resume command (for PowerShell on Windows) |
+| `y` | Copy a path, a block of a session or a prompt |
+| `Y` | Copy a file's text (memory, config, files), a reply (history), or the command that resumes a session (for PowerShell on Windows) |
+| `w` | Write a file, a session, a block or a prompt and its reply to a path you type |
+| `<` `>` `=` | Narrow, widen or reset the focused pane |
 | `o` `O` | Reveal in the file manager; open |
 | `t` `[` `]` | Choose a theme; previous, next |
 | `M` | Show values that look like secrets |
 | `R` | Reload |
 | `:` | Commands: `theme nord`, `grep …`, `mouse off`, `q` |
 
-With the mouse, a click selects, a second click opens or folds, and the wheel scrolls without moving the selection; the next key brings the view back to it. `:mouse off` gives text selection back to your terminal.
+With the mouse, a click selects, a second click opens or folds, and the wheel scrolls without moving the selection; the next key brings the view back to it. The border between two panes can be dragged, and double-clicked to put it back.
+
+## Copying
+
+Click an underlined value, such as a session's id or directory, to copy it. Drag across text to select it: it is copied when you let go, without the pane borders, padding or indent. `:mouse off` hands the mouse back to your terminal, and most terminals select for themselves while Shift is held.
+
+Where the text goes:
+
+- **Inside tmux** (3.2 or newer) it goes to tmux's paste buffer, and tmux sends it to the terminal you are attached from, which may be on another machine. This needs tmux's `set-clipboard` to be `external`, the default, or `on`.
+- **Otherwise**, to this machine's clipboard.
+- **Over SSH** without tmux, your terminal is asked to take it (OSC 52), which most do; some need it allowed.
 
 ## Without the interface
 
@@ -121,6 +134,7 @@ Use obsession for a `/export` file, such as one somebody sent you, or on a machi
 Browsing changes nothing under your Claude directory. It is written to only when you:
 
 - **edit** a file in your editor;
+- **write** a copy of something with `w`, to a path under it that you type;
 - **delete**: the files move to claudeman's trash, and `u` puts them back. `P` deletes outright instead. A running session is refused. The trash takes up space until you empty it (`X` in the trash view);
 - **remove prompts** from `history.jsonl` as part of a delete, which is off unless you turn it on with `h`;
 - **resume** a session, which runs `claude`.
@@ -143,6 +157,8 @@ The `XDG_*` variables are honoured, and `CLAUDEMAN_HOME` puts all three in one p
 Developed and used on macOS. GitHub Actions runs the tests, which drive the interface on an in-memory terminal, on Linux, macOS and Windows, and drives the program in a real terminal on Linux and macOS. Nobody has yet used it by hand on Linux or Windows; reports are welcome.
 
 For colour, claudeman reads `COLORTERM`. If it guesses wrong, set `CLAUDEMAN_COLOR` to `truecolor` or `256`.
+
+**Borders and symbols showing as `_` or `q`** in tmux, typically after attaching over SSH, mean tmux thinks your terminal cannot show UTF-8, because the SSH session has no UTF-8 locale. Attach with `tmux -u attach`; or set `LANG=en_US.UTF-8` in your shell's profile on the machine you connect to; or have SSH pass your locale along, with `SendEnv LANG LC_*` in `~/.ssh/config` on the machine you connect from.
 
 ## Development
 

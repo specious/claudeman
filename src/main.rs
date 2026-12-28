@@ -24,7 +24,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
-    KeyEventKind, KeyModifiers,
+    KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
@@ -174,11 +174,23 @@ fn export_command(env: &Env, args: &Args, wanted: &str) -> Result<(), String> {
 
 type Screen = Terminal<CrosstermBackend<Stdout>>;
 
+/// Ask for clicks, drags and the wheel, and not for the pointer passing over:
+/// crossterm's own capture reports every movement, which would wake us, and
+/// cross a network, for nothing. Windows has one switch for all of it.
+fn capture_mouse() -> io::Result<()> {
+    if cfg!(windows) {
+        return execute!(io::stdout(), EnableMouseCapture);
+    }
+    let mut out = io::stdout();
+    out.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1015h\x1b[?1006h")?;
+    out.flush()
+}
+
 fn enter(mouse: bool) -> io::Result<()> {
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
     if mouse {
-        execute!(io::stdout(), EnableMouseCapture)?;
+        capture_mouse()?;
     }
     Ok(())
 }
@@ -217,7 +229,7 @@ fn run(terminal: &mut Screen, app: &mut App) -> io::Result<()> {
         if app.mouse != mouse {
             mouse = app.mouse;
             if mouse {
-                execute!(io::stdout(), EnableMouseCapture)?;
+                capture_mouse()?;
             } else {
                 execute!(io::stdout(), DisableMouseCapture)?;
             }
@@ -231,9 +243,9 @@ fn run(terminal: &mut Screen, app: &mut App) -> io::Result<()> {
             terminal.draw(|frame| app.draw(frame))?;
             dirty = false;
         }
-        // Wake often while work is coming in, seldom when idle.
-        let wait = Duration::from_millis(if app.busy() { 30 } else { 120 });
-        if event::poll(wait)? {
+        // Wake often while work is coming in, seldom when idle. A key ends the
+        // wait at once.
+        if event::poll(app.patience())? {
             // Take everything that is queued before drawing again, so holding a
             // key down does not fall behind.
             loop {
@@ -246,15 +258,24 @@ fn run(terminal: &mut Screen, app: &mut App) -> io::Result<()> {
                 {
                     suspend(app.mouse)?;
                     terminal.clear()?;
+                    dirty = true;
                 } else {
-                    app.on_event(event);
+                    // The wheel and a drag come in floods, drawn once they end.
+                    let flood = matches!(
+                        &event,
+                        Event::Mouse(m) if !matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::Up(_))
+                    );
+                    // A key or a click acts on what is on screen, its paging sizes
+                    // and what is where, so that has to be up to date first.
+                    if !flood && dirty {
+                        terminal.draw(|frame| app.draw(frame))?;
+                        dirty = false;
+                    }
+                    dirty |= app.on_event(event);
                 }
-                dirty = true;
                 if app.request.is_some() || app.quit || !event::poll(Duration::ZERO)? {
                     break;
                 }
-                // Draw between keys so that paging sizes are current.
-                terminal.draw(|frame| app.draw(frame))?;
             }
         }
     }

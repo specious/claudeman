@@ -1,7 +1,7 @@
 //! What the side panel says about the selection, and the statistics page.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jiff::civil::Date;
 use jiff::{ToSpan, ZonedDateTime};
@@ -11,7 +11,8 @@ use serde_json::Value;
 
 use super::markdown;
 use super::preview;
-use super::text::{para, row, span, wrap};
+use super::replies;
+use super::text::{para, plain, row, span, wrap};
 use super::{App, View};
 use crate::library;
 use crate::scan::{Project, Session};
@@ -19,27 +20,87 @@ use crate::stats;
 use crate::theme::Palette;
 use crate::util;
 
-fn title(text: &str, p: &Palette, width: usize) -> Vec<Line<'static>> {
-    para(text, Style::default().fg(p.accent).add_modifier(Modifier::BOLD), width, 0)
+/// The most of one reply the history preview lays out, in characters.
+const REPLY_SHOWN: usize = 20_000;
+
+/// What the preview pane shows.
+#[derive(Default)]
+pub struct Page {
+    pub lines: Vec<Line<'static>>,
+    /// The lines a click copies something from, and what.
+    copy: Vec<(usize, String)>,
+    /// A session whose replies the page is waiting for.
+    pub want: Option<PathBuf>,
 }
 
-fn heading(text: &str, p: &Palette, width: usize) -> Line<'static> {
-    let used = util::width(text) + 4;
-    Line::from(vec![
-        span("── ", Style::default().fg(p.border)),
-        span(text.to_string(), Style::default().fg(p.accent2).add_modifier(Modifier::BOLD)),
-        span(format!(" {}", "─".repeat(width.saturating_sub(used))), Style::default().fg(p.border)),
-    ])
+impl Page {
+    fn of(lines: Vec<Line<'static>>) -> Page {
+        Page { lines, ..Page::default() }
+    }
+
+    pub fn value(&self, line: usize) -> Option<&str> {
+        self.copy.iter().find(|(at, _)| *at == line).map(|(_, value)| value.as_str())
+    }
+
+    fn push(&mut self, line: Line<'static>) {
+        self.lines.push(line);
+    }
+
+    fn extend(&mut self, lines: impl IntoIterator<Item = Line<'static>>) {
+        self.lines.extend(lines);
+    }
+
+    /// Append another page, its copyable lines still its own.
+    fn append(&mut self, other: Page) {
+        let from = self.lines.len();
+        self.copy.extend(other.copy.into_iter().map(|(at, value)| (from + at, value)));
+        self.lines.extend(other.lines);
+    }
+
+    /// A blank line, unless one is there already or nothing is above.
+    fn gap(&mut self) {
+        if self.lines.last().is_some_and(|l| !plain(l).is_empty()) {
+            self.push(Line::default());
+        }
+    }
+
+    /// A section heading, with space around it.
+    fn heading(&mut self, text: &str, p: &Palette, width: usize) {
+        let used = util::width(text) + 4;
+        self.gap();
+        self.push(Line::from(vec![
+            span("── ", Style::default().fg(p.border)),
+            span(text.to_string(), Style::default().fg(p.accent2).add_modifier(Modifier::BOLD)),
+            span(format!(" {}", "─".repeat(width.saturating_sub(used))), Style::default().fg(p.border)),
+        ]));
+        self.push(Line::default());
+    }
+
+    fn field(&mut self, name: &str, value: impl Into<String>, p: &Palette, width: usize) {
+        self.lines.extend(field(name, &value.into(), Style::default().fg(p.fg), p, width));
+    }
+
+    /// A field a click copies: `whole`, which may say more than what is shown.
+    fn copyable(&mut self, name: &str, shown: impl Into<String>, whole: impl Into<String>, p: &Palette, width: usize) {
+        let style = Style::default().fg(p.fg).add_modifier(Modifier::UNDERLINED);
+        let lines = field(name, &shown.into(), style, p, width);
+        let (from, whole) = (self.lines.len(), whole.into());
+        self.copy.extend((from..from + lines.len()).map(|at| (at, whole.clone())));
+        self.lines.extend(lines);
+    }
 }
 
-fn field(name: &str, value: impl Into<String>, p: &Palette, width: usize) -> Vec<Line<'static>> {
+fn field(name: &str, value: &str, style: Style, p: &Palette, width: usize) -> Vec<Line<'static>> {
     let first = [span(format!("{name:<10}"), Style::default().fg(p.faint))];
     let rest = [Span::raw(" ".repeat(10))];
-    let value = util::sanitize(&value.into());
-    wrap(&[span(value, Style::default().fg(p.fg))], width, &first, &rest, false)
+    wrap(&[span(util::sanitize(value), style)], width, &first, &rest, false)
 }
 
-fn session_page(app: &App, s: &Session, width: usize) -> Vec<Line<'static>> {
+fn title(text: &str, p: &Palette, width: usize) -> Page {
+    Page::of(para(text, Style::default().fg(p.accent).add_modifier(Modifier::BOLD), width, 0))
+}
+
+fn session_page(app: &App, s: &Session, width: usize) -> Page {
     let p = &app.palette;
     let mut out = title(&s.title(), p, width);
     if let Some(live) = app.live.get(&s.id) {
@@ -50,30 +111,30 @@ fn session_page(app: &App, s: &Session, width: usize) -> Vec<Line<'static>> {
         )));
     }
     out.push(Line::default());
-    out.extend(field("project", app.project_label(&s.project), p, width));
-    out.extend(field("id", s.id.clone(), p, width));
+    out.field("project", app.project_label(&s.project), p, width);
+    out.copyable("id", s.id.clone(), s.id.clone(), p, width);
     let Some(x) = &s.summary else {
         out.push(Line::default());
         out.push(Line::from(span("reading…", Style::default().fg(p.faint))));
         return out;
     };
     if let Some(cwd) = &x.cwd {
-        out.extend(field("directory", util::tilde(Path::new(cwd), &app.env.home), p, width));
+        out.copyable("directory", util::tilde(Path::new(cwd), &app.env.home), cwd.clone(), p, width);
     }
     if let Some(branch) = &x.branch {
-        out.extend(field("branch", branch.clone(), p, width));
+        out.copyable("branch", branch.clone(), branch.clone(), p, width);
     }
     if x.started > 0 {
         let span_text =
             format!("{} → {} ({} ago)", util::date_time(x.started), util::date_time(x.ended), util::age(x.ended));
-        out.extend(field("when", span_text, p, width));
+        out.field("when", span_text, p, width);
     }
     if !x.models.is_empty() {
         let version = x.version.as_ref().map(|v| format!(" · v{v}")).unwrap_or_default();
-        out.extend(field("model", x.models.join(", ") + &version, p, width));
+        out.field("model", x.models.join(", ") + &version, p, width);
     }
     let usage = x.usage();
-    out.extend(field(
+    out.field(
         "turns",
         [
             util::plural(x.n_prompts.into(), "prompt", "prompts"),
@@ -84,8 +145,8 @@ fn session_page(app: &App, s: &Session, width: usize) -> Vec<Line<'static>> {
         .join(" · "),
         p,
         width,
-    ));
-    out.extend(field(
+    );
+    out.field(
         "tokens",
         format!(
             "{} in · {} out · {} cache read · {} cache write",
@@ -96,7 +157,7 @@ fn session_page(app: &App, s: &Session, width: usize) -> Vec<Line<'static>> {
         ),
         p,
         width,
-    ));
+    );
     let mut spent = Vec::new();
     if let Some(cost) = x.cost {
         spent.push(format!("${cost:.2}"));
@@ -108,19 +169,19 @@ fn session_page(app: &App, s: &Session, width: usize) -> Vec<Line<'static>> {
         spent.push(format!("+{} −{} lines", x.lines_added, x.lines_removed));
     }
     if !spent.is_empty() {
-        out.extend(field("spent", spent.join(" · "), p, width));
+        out.field("spent", spent.join(" · "), p, width);
     }
-    out.extend(field("on disk", format!("{} ({} transcript)", util::size(s.disk), util::size(s.size)), p, width));
+    out.field("on disk", format!("{} ({} transcript)", util::size(s.disk), util::size(s.size)), p, width);
+    out.copyable("file", util::tilde(&s.path, &app.env.home), s.path.display().to_string(), p, width);
 
     if !x.tools.is_empty() {
         let mut tools: Vec<_> = x.tools.iter().collect();
         tools.sort_by(|a, b| b.1.cmp(a.1));
         let text = tools.iter().take(8).map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(" · ");
-        out.extend(field("tools", text, p, width));
+        out.field("tools", text, p, width);
     }
     if !x.prompts.is_empty() {
-        out.push(Line::default());
-        out.push(heading("prompts", p, width));
+        out.heading("prompts", p, width);
         for (_, text) in &x.prompts {
             let first = [span("❯ ", Style::default().fg(p.accent))];
             let lines =
@@ -133,35 +194,34 @@ fn session_page(app: &App, s: &Session, width: usize) -> Vec<Line<'static>> {
         }
     }
     if let Some(reply) = &x.last_reply {
-        out.push(Line::default());
-        out.push(heading("last reply", p, width));
+        out.heading("last reply", p, width);
         out.extend(markdown::render(reply, p, width, 0));
     }
     out
 }
 
-fn project_page(app: &App, project: &Project, width: usize) -> Vec<Line<'static>> {
+fn project_page(app: &App, project: &Project, width: usize) -> Page {
     let p = &app.palette;
     let mut out = title(&project.label.clone(), p, width);
     out.push(Line::default());
     let sessions: Vec<&Session> = app.sessions.iter().filter(|s| s.project == project.name).collect();
     if let Some(cwd) = &project.cwd {
         let gone = if project.gone { "  (no longer there)" } else { "" };
-        out.extend(field("directory", util::tilde(Path::new(cwd), &app.env.home) + gone, p, width));
+        out.copyable("directory", util::tilde(Path::new(cwd), &app.env.home) + gone, cwd.clone(), p, width);
     }
-    out.extend(field("folder", project.name.clone(), p, width));
+    out.copyable("folder", project.name.clone(), project.dir.display().to_string(), p, width);
     if let Some(alias) = &project.alias {
-        out.extend(field("alias of", util::tilde(Path::new(alias), &app.env.home), p, width));
+        out.copyable("alias of", util::tilde(Path::new(alias), &app.env.home), alias.clone(), p, width);
     }
-    out.extend(field("sessions", sessions.len().to_string(), p, width));
-    out.extend(field("memories", project.memories.to_string(), p, width));
+    out.field("sessions", sessions.len().to_string(), p, width);
+    out.field("memories", project.memories.to_string(), p, width);
     let disk = app.sizes.get(&project.dir).copied().unwrap_or_default();
-    out.extend(field("on disk", util::size(disk), p, width));
+    out.field("on disk", util::size(disk), p, width);
     let read: Vec<_> = sessions.iter().filter_map(|s| s.summary.as_ref()).collect();
     let started = read.iter().map(|x| x.started).filter(|&t| t > 0).min().unwrap_or(0);
     let ended = read.iter().map(|x| x.ended).max().unwrap_or(0);
     if started > 0 {
-        out.extend(field("active", format!("{} → {}", util::date_time(started), util::date_time(ended)), p, width));
+        out.field("active", format!("{} → {}", util::date_time(started), util::date_time(ended)), p, width);
     }
     if !read.is_empty() {
         let prompts: u64 = read.iter().map(|x| x.n_prompts as u64).sum();
@@ -171,33 +231,33 @@ fn project_page(app: &App, project: &Project, width: usize) -> Vec<Line<'static>
             util::plural(prompts, "prompt", "prompts"),
             util::plural(tools, "tool call", "tool calls")
         );
-        out.extend(field("turns", turns, p, width));
+        out.field("turns", turns, p, width);
         let tokens: u64 = read.iter().map(|x| x.usage().output).sum();
-        out.extend(field("tokens", format!("{} out", util::count(tokens)), p, width));
+        out.field("tokens", format!("{} out", util::count(tokens)), p, width);
     }
     let cost: f64 = read.iter().filter_map(|x| x.cost).sum();
     if cost > 0.0 {
-        out.extend(field("recorded", format!("${cost:.2}"), p, width));
+        out.field("recorded", format!("${cost:.2}"), p, width);
     }
     let working: u64 = read.iter().map(|x| x.active_ms).sum();
     if working > 0 {
-        out.extend(field("working", util::duration(working), p, width));
+        out.field("working", util::duration(working), p, width);
     }
     let index = project.dir.join("memory/MEMORY.md");
     if index.is_file() {
-        out.push(Line::default());
-        out.push(heading("MEMORY.md  (e edits)", p, width));
+        out.heading("MEMORY.md  (e edits)", p, width);
         out.extend(preview::file(&index, p, width, app.reveal));
     }
     out
 }
 
-fn file_head(path: &Path, about: &str, app: &App, width: usize) -> Vec<Line<'static>> {
+fn file_head(path: &Path, about: &str, app: &App, width: usize) -> Page {
     let p = &app.palette;
-    let mut out = vec![Line::from(span(
+    let mut out = Page::of(vec![Line::from(span(
         util::fit_left(&util::tilde(path, &app.env.home), width),
-        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-    ))];
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+    ))]);
+    out.copy.push((0, path.display().to_string()));
     if !about.is_empty() {
         out.extend(para(about, Style::default().fg(p.dim).add_modifier(Modifier::ITALIC), width, 0));
     }
@@ -210,13 +270,57 @@ fn file_head(path: &Path, about: &str, app: &App, width: usize) -> Vec<Line<'sta
         )));
     }
     out.push(Line::from(span("─".repeat(width), Style::default().fg(p.border))));
+    out.push(Line::default());
+    out
+}
+
+fn history_page(app: &App, width: usize) -> Page {
+    let p = &app.palette;
+    let faint = Style::default().fg(p.faint);
+    let mut out = Page::default();
+    let Some(h) = app.selected_history() else {
+        out.push(Line::from(span("no prompt history", faint)));
+        return out;
+    };
+    out.field("when", format!("{} ({} ago)", util::date_time(h.ts), util::age(h.ts)), p, width);
+    out.copyable("project", util::tilde(Path::new(&h.project), &app.env.home), h.project.clone(), p, width);
+    let session = app.sessions.iter().find(|s| s.id == h.session);
+    out.field(
+        "session",
+        session.map_or_else(|| format!("{} (no longer on disk)", h.session), Session::title),
+        p,
+        width,
+    );
+    out.copyable("id", h.session.clone(), h.session.clone(), p, width);
+    out.heading("prompt", p, width);
+    out.extend(para(&h.text, Style::default().fg(p.fg), width, 0));
+
+    let Some(session) = session else { return out };
+    out.want = app.replies.stale(&session.path).then(|| session.path.clone());
+    let found = app.replies.get(&session.path).map(|all| replies::find(all, h.ts, &h.text));
+    let tools = match found {
+        Some(Some(e)) if e.tools > 0 => format!(" · {}", util::plural(e.tools as u64, "tool call", "tool calls")),
+        _ => String::new(),
+    };
+    out.heading(&format!("reply{tools}"), p, width);
+    match found {
+        None => out.push(Line::from(span("reading…", faint))),
+        Some(Some(e)) if !e.reply.is_empty() => {
+            let end = e.reply.char_indices().nth(REPLY_SHOWN).map_or(e.reply.len(), |(at, _)| at);
+            out.extend(markdown::render(&e.reply[..end], p, width, 0));
+            if end < e.reply.len() {
+                out.push(Line::from(span("… the reply goes on; ↵ opens the session", faint)));
+            }
+        }
+        Some(_) => out.push(Line::from(span("none is recorded for this prompt", faint))),
+    }
     out
 }
 
 /// The content of the preview pane, and a key that says when to build it again.
 pub fn preview_key(app: &App) -> String {
     let selection = match app.view {
-        View::Projects if app.pane == 0 => app.selected_project().map(|p| p.name.clone()),
+        View::Projects if app.subject() == 0 => app.selected_project().map(|p| p.name.clone()),
         View::Projects | View::Sessions => app
             .selected_session()
             .map(|s| format!("{}{}{}", s.path.display(), s.summary.is_some(), app.live.contains_key(&s.id))),
@@ -227,18 +331,18 @@ pub fn preview_key(app: &App) -> String {
     format!(
         "{:?}|{}|{}|{}|{:?}",
         app.view,
-        app.pane == 0 && app.view == View::Projects,
+        app.subject() == 0 && app.view == View::Projects,
         app.theme,
         app.reveal,
         selection
     )
 }
 
-pub fn preview(app: &App, width: usize) -> Vec<Line<'static>> {
+pub fn preview(app: &App, width: usize) -> Page {
     let p = &app.palette;
-    let empty = |text: &str| vec![Line::from(span(text.to_string(), Style::default().fg(p.faint)))];
+    let empty = |text: &str| Page::of(vec![Line::from(span(text.to_string(), Style::default().fg(p.faint)))]);
     match app.view {
-        View::Projects if app.pane == 0 => match app.selected_project() {
+        View::Projects if app.subject() == 0 => match app.selected_project() {
             Some(project) => project_page(app, project, width),
             None => empty("no projects yet"),
         },
@@ -270,49 +374,35 @@ pub fn preview(app: &App, width: usize) -> Vec<Line<'static>> {
             };
             let mut out = file_head(&node.path, &about, app, width);
             if let Some(session) = app.sessions.iter().find(|s| s.path == node.path) {
-                out.extend(session_page(app, session, width));
-                out.push(Line::default());
-                out.push(heading("records", p, width));
+                out.append(session_page(app, session, width));
+                out.heading("records", p, width);
             }
             out.extend(preview::file(&node.path, p, width, app.reveal));
             out
         }
-        View::History => {
-            let Some(h) = app.selected_history() else { return empty("no prompt history") };
-            let mut out = field("when", format!("{} ({} ago)", util::date_time(h.ts), util::age(h.ts)), p, width);
-            out.extend(field("project", util::tilde(Path::new(&h.project), &app.env.home), p, width));
-            let session = app.sessions.iter().find(|s| s.id == h.session);
-            out.extend(field(
-                "session",
-                session.map_or_else(|| format!("{} (no longer on disk)", h.session), Session::title),
-                p,
-                width,
-            ));
-            out.push(Line::default());
-            out.push(heading("prompt", p, width));
-            out.extend(para(&h.text, Style::default().fg(p.fg), width, 0));
-            out
-        }
+        View::History => history_page(app, width),
         View::Trash => {
             let Some(entry) = app.selected_trash() else {
                 return empty("The trash is empty. Deleted sessions wait here until you empty it.");
             };
             let mut out = title(&util::sanitize(&entry.manifest.label), p, width);
             out.push(Line::default());
-            out.extend(field("deleted", util::date_time(entry.manifest.deleted), p, width));
-            out.extend(field("size", util::size(entry.size()), p, width));
+            out.field("deleted", util::date_time(entry.manifest.deleted), p, width);
+            out.field("size", util::size(entry.size()), p, width);
             let history: usize = entry.manifest.history.iter().map(|(_, l)| l.len()).sum();
             if history > 0 {
-                out.extend(field("history", format!("{history} prompts taken out"), p, width));
+                out.field("history", format!("{history} prompts taken out"), p, width);
             }
-            out.push(Line::default());
-            out.push(heading("u puts these back", p, width));
+            out.heading("u puts these back", p, width);
             for item in &entry.manifest.items {
-                out.extend(para(&util::tilde(&item.original, &app.env.home), Style::default().fg(p.dim), width, 0));
+                let lines = para(&util::tilde(&item.original, &app.env.home), Style::default().fg(p.dim), width, 0);
+                let (from, whole) = (out.lines.len(), item.original.display().to_string());
+                out.copy.extend((from..from + lines.len()).map(|at| (at, whole.clone())));
+                out.extend(lines);
             }
             out
         }
-        View::Stats => stats_page(app, width),
+        View::Stats => Page::of(stats_page(app, width)),
     }
 }
 
@@ -420,7 +510,7 @@ fn calendar(
 fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
     let p = &app.palette;
     let s = stats::gather(&app.sessions);
-    let mut out = Vec::new();
+    let mut out = Page::default();
     let size_of = |path: &Path| app.sizes.get(path).copied().unwrap_or(0);
     let claude: u64 = app.env.claude_dirs.iter().map(|d| size_of(d)).sum();
 
@@ -444,7 +534,7 @@ fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
     if s.lines_added > 0 {
         figures.push((format!("+{}", util::count(s.lines_added)), "lines added"));
     }
-    tiles(&mut out, &figures, p, width);
+    tiles(&mut out.lines, &figures, p, width);
     if s.read < s.sessions {
         out.push(Line::from(span(
             format!("reading sessions… {}/{}", s.read, s.sessions),
@@ -453,9 +543,8 @@ fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
     }
 
     if !s.days.is_empty() {
-        out.push(Line::default());
-        out.push(heading("activity, replies per day", p, width));
-        calendar(&mut out, &s.days, p, width);
+        out.heading("activity, replies per day", p, width);
+        calendar(&mut out.lines, &s.days, p, width);
         let most = s.hours.iter().copied().max().unwrap_or(0).max(1);
         let bars: String = s
             .hours
@@ -478,8 +567,7 @@ fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
     }
 
     if !s.models.is_empty() {
-        out.push(Line::default());
-        out.push(heading("tokens by model", p, width));
+        out.heading("tokens by model", p, width);
         let name = s.models.keys().map(String::len).max().unwrap_or(0).min(width / 2).max(8);
         // Five columns of figures where they fit, else the first three.
         let wide = width >= name + 2 + 5 * 12;
@@ -501,8 +589,7 @@ fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
     }
 
     if !app.sizes.is_empty() {
-        out.push(Line::default());
-        out.push(heading("size on disk, inside the Claude directory", p, width));
+        out.heading("size on disk, inside the Claude directory", p, width);
         let dir = app.env.claude_dir();
         let mut parts: Vec<(String, u64)> = fs::read_dir(dir)
             .into_iter()
@@ -521,7 +608,7 @@ fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
             parts.push(("everything else".into(), rest));
         }
         let items: Vec<_> = parts.into_iter().map(|(n, v)| (util::sanitize(&n), v, util::size(v))).collect();
-        chart(&mut out, &items, p.accent, p, width);
+        chart(&mut out.lines, &items, p.accent, p, width);
 
         let others: Vec<_> = app
             .env
@@ -535,30 +622,27 @@ fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
             .filter(|x| x.1 > 0)
             .collect();
         if !others.is_empty() {
-            out.push(Line::default());
-            out.push(heading("elsewhere on this machine", p, width));
-            chart(&mut out, &others, p.accent3, p, width);
+            out.heading("elsewhere on this machine", p, width);
+            chart(&mut out.lines, &others, p.accent3, p, width);
         }
     }
 
     let mut projects: Vec<_> = s.projects.iter().collect();
     projects.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(b.0)));
     if !projects.is_empty() {
-        out.push(Line::default());
-        out.push(heading("sessions by project", p, width));
+        out.heading("sessions by project", p, width);
         let items: Vec<_> = projects
             .iter()
             .take(10)
             .map(|(name, (n, size))| (app.project_label(name), *size, format!("{} · {n:>3}", util::size(*size))))
             .collect();
-        chart(&mut out, &items, p.accent2, p, width);
+        chart(&mut out.lines, &items, p.accent2, p, width);
     }
 
     let mut largest: Vec<&Session> = app.sessions.iter().collect();
     largest.sort_by_key(|x| std::cmp::Reverse(x.disk));
     if !largest.is_empty() {
-        out.push(Line::default());
-        out.push(heading("largest sessions", p, width));
+        out.heading("largest sessions", p, width);
         for x in largest.iter().take(8) {
             out.push(row(
                 vec![
@@ -574,18 +658,16 @@ fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut tools: Vec<_> = s.tools.iter().collect();
     tools.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
     if !tools.is_empty() {
-        out.push(Line::default());
-        out.push(heading("tools", p, width));
+        out.heading("tools", p, width);
         let items: Vec<_> = tools.iter().take(14).map(|(n, c)| (util::sanitize(n), **c, util::count(**c))).collect();
-        chart(&mut out, &items, p.accent3, p, width);
+        chart(&mut out.lines, &items, p.accent3, p, width);
     }
 
     // Claude Code's own running totals also count sessions since swept away.
     if let Ok(bytes) = fs::read(app.env.claude_dir().join("stats-cache.json"))
         && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
     {
-        out.push(Line::default());
-        out.push(heading("Claude Code's own totals (stats-cache.json)", p, width));
+        out.heading("Claude Code's own totals (stats-cache.json)", p, width);
         let number = |key: &str| v[key].as_u64().map(util::count).unwrap_or_else(|| "?".into());
         let since = v["firstSessionDate"].as_str().map(util::parse_time).unwrap_or(0);
         let text = format!(
@@ -597,5 +679,5 @@ fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
         );
         out.extend(para(&text, Style::default().fg(p.dim), width, 2));
     }
-    out
+    out.lines
 }

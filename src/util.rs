@@ -318,17 +318,32 @@ pub fn which(program: &str) -> Option<PathBuf> {
     None
 }
 
+/// A name beside `path` to build it under.
+fn beside(path: &Path) -> PathBuf {
+    // Two threads may write the same file at once, each needing its own.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    PathBuf::from(tmp)
+}
+
+/// Copy a file, permissions and all, replacing what is there in one step.
+pub fn copy_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = beside(to);
+    let copied = fs::copy(from, &tmp).and_then(|_| fs::rename(&tmp, to));
+    if copied.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    copied
+}
+
 /// Write a file only its owner can read, replacing it in one step.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    // Two threads may write the same file at once, each needing its own.
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let tmp = PathBuf::from(tmp);
+    let tmp = beside(path);
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]

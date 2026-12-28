@@ -9,8 +9,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 
+use super::mouse::{self, Drag};
 use super::text::{row, span, spans_width};
-use super::{App, Click, Confirm, EXPORT_FIELDS, ExportForm, List, Mode, Popup, VIEWS, View, pages};
+use super::{App, Click, Confirm, EXPORT_FIELDS, ExportForm, List, Mode, Popup, VIEWS, View, layout, pages};
 use crate::theme;
 use crate::util;
 
@@ -18,6 +19,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let p = app.palette;
     app.hits.clear();
+    app.areas.clear();
+    app.copyables.clear();
+    app.shown.clear();
     frame.buffer_mut().set_style(area, Style::default().fg(p.fg).bg(p.bg));
     if area.width < 30 || area.height < 8 {
         frame.buffer_mut().set_string(area.x, area.y, "too small", Style::default());
@@ -35,10 +39,34 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     } else {
         draw_view(app, frame.buffer_mut(), body);
     }
-    draw_footer(app, frame, footer);
     if app.popup.is_some() {
         draw_popup(app, frame, body);
     }
+    // Before the footer: letting go of a selection leaves a notice there.
+    draw_selection(app, frame.buffer_mut());
+    draw_footer(app, frame, footer);
+}
+
+fn draw_selection(app: &mut App, buf: &mut Buffer) {
+    let p = app.palette;
+    let Some(Drag::Text { area, from, to, moved: true, let_go, .. }) = &mut app.drag else { return };
+    let (area, from, to) = (*area, *from, *to);
+    let text = std::mem::take(let_go).then(|| mouse::selected(buf, area, from, to));
+    mouse::paint(buf, area, from, to, Style::default().fg(p.bg).bg(p.accent));
+    if let Some(text) = text {
+        app.yank(Some(text));
+    }
+}
+
+/// A pane's inside without its first column, where the cursor's mark goes.
+fn past_mark(inner: Rect) -> Rect {
+    Rect { x: inner.x + 1, width: inner.width.saturating_sub(1), ..inner }
+}
+
+/// Note that a click in `area` copies `value`.
+fn copies(app: &mut App, area: Rect, value: String) {
+    app.hits.push((area, Click::Copy(app.copyables.len())));
+    app.copyables.push(value);
 }
 
 fn draw_header(app: &mut App, buf: &mut Buffer, area: Rect) {
@@ -126,6 +154,9 @@ fn scrollbar(app: &App, buf: &mut Buffer, inner: Rect, top: usize, total: usize)
     }
 }
 
+/// The width of the projects list from which it shows both of its columns.
+const BOTH_COLUMNS: usize = 30;
+
 /// A row of a list: an item that can be selected, or a heading between items.
 enum Row {
     /// By its index in what the list is of.
@@ -154,8 +185,10 @@ fn list(
     state.pos = state.pos.min(items.saturating_sub(1));
     let selected = rows.iter().enumerate().filter(|(_, r)| is_item(r)).nth(state.pos).map_or(0, |(i, _)| i);
     if !app.hold {
-        // Show the heading above the first item of a group along with it.
-        let lead = usize::from(selected > 0 && !is_item(&rows[selected - 1]));
+        // Show the heading above the first item of a group along with it, and
+        // the line that sets it apart from the item.
+        let lead = rows[..selected].iter().rev().take_while(|r| !is_item(r)).count().min(2);
+        let lead = lead.min(height.saturating_sub(1));
         if selected < state.top + lead {
             state.top = selected - lead;
         } else if selected >= state.top + height {
@@ -223,53 +256,36 @@ fn session_line(app: &App, index: usize, width: usize, with_project: bool) -> Li
     row(left, right, width)
 }
 
-/// The panes of a view, from left to right, for this width. Panes that do not
-/// fit are dropped from the side away from the focus.
-fn columns(body: Rect, weights: &[u16], focus: usize) -> Vec<(usize, Rect)> {
-    let fit = if body.width >= 110 {
-        3
-    } else if body.width >= 64 {
-        2
-    } else {
-        1
-    };
-    let count = weights.len().min(fit);
-    let first = focus.saturating_sub(count - 1).min(weights.len() - count);
-    let shown = first..first + count;
-    let total: u16 = shown.clone().map(|i| weights[i]).sum();
-    let mut x = body.x;
-    shown
-        .clone()
-        .map(|i| {
-            let width = if i + 1 == shown.end {
-                body.right() - x
-            } else {
-                (body.width as u32 * weights[i] as u32 / total as u32) as u16
-            };
-            let area = Rect { x, width, ..body };
-            x += width;
-            (i, area)
-        })
-        .collect()
-}
-
 fn draw_view(app: &mut App, buf: &mut Buffer, body: Rect) {
-    let weights: &[u16] = match app.view {
-        View::Projects => &[20, 40, 40],
-        View::Sessions => &[55, 45],
-        View::Memory | View::Config | View::Files => &[38, 62],
-        View::History => &[55, 45],
-        View::Trash => &[45, 55],
-        View::Stats => &[1],
-    };
+    if !app.preview_focused() {
+        app.subject = app.pane;
+    }
+    let count = app.panes();
     let focus = if app.view == View::Stats { 0 } else { app.pane };
-    for (index, area) in columns(body, weights, focus) {
+    app.shown = layout::columns(body, app.widths(), focus);
+    for (index, area) in app.shown.clone() {
         app.hits.push((area, Click::Pane(index)));
         let focused = index == focus;
-        if index + 1 == weights.len() {
+        if index + 1 == count {
             draw_preview(app, buf, area, focused);
         } else {
             draw_list(app, buf, area, index, focused);
+        }
+    }
+    // The border between two panes can be dragged; it lights up while it is.
+    let borders: Vec<(usize, u16)> =
+        app.shown.iter().take(app.shown.len().saturating_sub(1)).map(|&(i, a)| (i, a.right() - 1)).collect();
+    for (left, x) in borders {
+        let area = Rect { x, width: 2, ..body };
+        app.hits.push((area, Click::Border(left)));
+        if matches!(app.drag, Some(Drag::Border { left: held }) if held == left) {
+            for y in area.y + 1..area.bottom().saturating_sub(1) {
+                for x in area.x..area.right() {
+                    if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
+                        cell.set_fg(app.palette.accent);
+                    }
+                }
+            }
         }
     }
 }
@@ -302,11 +318,15 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
                     if live { span("● ", Style::default().fg(p.added)) } else { Span::raw("  ") },
                     span(project.label.clone(), Style::default().fg(color)),
                 ];
+                // Each number ends where its column's name above the list does.
                 let mut right = Vec::new();
-                if project.memories > 0 {
-                    right.push(span(format!("✎{} ", project.memories), Style::default().fg(p.faint)));
+                if width >= BOTH_COLUMNS {
+                    let memories = if project.memories > 0 { project.memories.to_string() } else { String::new() };
+                    right.push(span(format!("{memories:>3}"), Style::default().fg(p.faint)));
+                    right.push(span(format!("{count:>9}"), Style::default().fg(p.accent2)));
+                } else {
+                    right.push(span(format!("{count:>3}"), Style::default().fg(p.accent2)));
                 }
-                right.push(span(format!("{count:>3}"), Style::default().fg(p.accent2)));
                 row(left, right, width)
             };
             (filtered(format!("projects · {}", rows.len())), rows, Box::new(line))
@@ -338,11 +358,15 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
                 let item = &entries[i];
                 // A filter ranks by match, so the groups are named per row.
                 if filter.is_empty() && group != Some(&item.group) {
+                    if group.is_some() {
+                        rows.push(Row::Heading(Line::default()));
+                    }
                     group = Some(&item.group);
                     rows.push(Row::Heading(Line::from(span(
-                        format!("{} ", util::sanitize(&item.group)),
+                        format!(" {}", util::sanitize(&item.group)),
                         Style::default().fg(p.accent2).add_modifier(Modifier::BOLD),
                     ))));
+                    rows.push(Row::Heading(Line::default()));
                 }
                 rows.push(Row::Item(i));
             }
@@ -458,7 +482,18 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
         View::Stats => return,
     };
 
-    let inner = pane(app, buf, area, &title, focused);
+    let mut inner = pane(app, buf, area, &title, focused);
+    app.areas.push(past_mark(inner));
+    if view == View::Projects && index == 0 && inner.height > 1 {
+        let faint = Style::default().fg(p.faint);
+        let mut labels = Vec::new();
+        if width >= BOTH_COLUMNS {
+            labels.push(span("memory ", faint));
+        }
+        labels.push(span("sessions", faint));
+        buf.set_line(inner.x, inner.y, &row(vec![], labels, width), inner.width);
+        inner = Rect { y: inner.y + 1, height: inner.height - 1, ..inner };
+    }
     let empty = !rows.iter().any(|r| matches!(r, Row::Item(_)));
     let second = view == View::Projects && index == 1;
     let mut state = if second { app.project_sessions } else { app.lists[view as usize] };
@@ -486,8 +521,8 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
 fn draw_preview(app: &mut App, buf: &mut Buffer, area: Rect, focused: bool) {
     let width = area.width.saturating_sub(3) as usize;
     let key = format!("{}|{width}", pages::preview_key(app));
-    let lines = match app.preview.take() {
-        Some((old, lines)) if old == key => lines,
+    let page = match app.preview.take() {
+        Some((old, page)) if old == key => page,
         // Still typing: building a preview now would hold up the next key.
         _ if app.typed.is_some() && app.mode == Mode::Filter => {
             pane(app, buf, area, "preview", focused);
@@ -495,18 +530,24 @@ fn draw_preview(app: &mut App, buf: &mut Buffer, area: Rect, focused: bool) {
         }
         _ => pages::preview(app, width),
     };
+    app.want_replies(page.want.as_deref());
     let title = if app.view == View::Stats { "statistics" } else { "preview" };
     let inner = pane(app, buf, area, title, focused);
+    app.areas.push(past_mark(inner));
     let height = inner.height as usize;
-    app.preview_scroll = app.preview_scroll.min(lines.len().saturating_sub(height));
+    app.preview_scroll = app.preview_scroll.min(page.lines.len().saturating_sub(height));
     if focused {
         app.page = height;
     }
-    for (i, line) in lines.iter().skip(app.preview_scroll).take(height).enumerate() {
-        buf.set_line(inner.x + 1, inner.y + i as u16, line, inner.width.saturating_sub(1));
+    for (i, line) in page.lines.iter().enumerate().skip(app.preview_scroll).take(height) {
+        let y = inner.y + (i - app.preview_scroll) as u16;
+        buf.set_line(inner.x + 1, y, line, inner.width.saturating_sub(1));
+        if let Some(value) = page.value(i) {
+            copies(app, Rect { y, height: 1, ..past_mark(inner) }, value.to_string());
+        }
     }
-    scrollbar(app, buf, inner, app.preview_scroll, lines.len());
-    app.preview = Some((key, lines));
+    scrollbar(app, buf, inner, app.preview_scroll, page.lines.len());
+    app.preview = Some((key, page));
 }
 
 fn draw_reader(app: &mut App, buf: &mut Buffer, body: Rect) {
@@ -515,25 +556,40 @@ fn draw_reader(app: &mut App, buf: &mut Buffer, body: Rect) {
     let depth = app.readers.len();
     let Some(mut reader) = app.readers.pop() else { return };
 
-    let mut title = util::sanitize(&reader.title);
+    let lead = if depth > 1 { "↳ " } else { "" };
+    let mut title = format!("{lead}{}", util::sanitize(&reader.title));
+    // The session's id, for a click to copy: where it is in the title, and whole.
+    let mut id = None;
     if let Some(t) = &reader.transcript {
         let m = &t.meta;
-        let mut facts = vec![util::date_time(m.started)];
+        let start = m.session_id.get(..8).unwrap_or(&m.session_id);
+        let short = if reader.subagent { "" } else { start };
+        let mut facts = vec![];
+        facts.extend((!short.is_empty()).then(|| short.to_string()));
+        facts.push(util::date_time(m.started));
         facts.extend(m.models.first().cloned());
         facts.push(format!("{} out", util::count(m.usage.output)));
         facts.extend(m.cost.map(|c| format!("${c:.2}")));
         let facts = facts.join(" · ");
         let room = (body.width as usize).saturating_sub(util::width(&facts) + 12);
-        title = format!("{} ── {facts}", util::fit(&title, room.max(16)));
+        let head = format!("{} ── ", util::fit(&title, room.max(16)));
+        let (at, wide) = (util::width(&head), util::width(short));
+        // Within what of the title is sure to show.
+        if wide > 0 && at + wide < body.width.saturating_sub(6) as usize {
+            id = Some((at as u16, wide as u16, m.session_id.clone()));
+        }
+        title = format!("{head}{facts}");
     }
-    if depth > 1 {
-        title = format!("↳ {title}");
+    let inner = pane(app, buf, body, &title, true);
+    if let Some((at, width, id)) = id {
+        // Past the corner and the space before the title.
+        let area = Rect { x: body.x + 2 + at, y: body.y, width, height: 1 };
+        buf.set_style(area, Style::default().add_modifier(Modifier::UNDERLINED));
+        app.areas.push(area);
+        copies(app, area, id);
     }
-    // Keep lines readable on very wide screens.
-    let wide = body.width.min(150);
-    let area = Rect { x: body.x + (body.width - wide) / 2, width: wide, ..body };
-    let inner = pane(app, buf, area, &title, true);
     let text = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
+    app.areas.push(text);
 
     reader.build(&p, text.width as usize, theme_index, text.height as usize, app.hold);
     if let Some(error) = &reader.error {
@@ -606,6 +662,7 @@ fn draw_search(app: &mut App, buf: &mut Buffer, body: Rect) {
     };
     let title = format!("“{}” · {count}{state}", view.query);
     let inner = pane(app, buf, body, &title, true);
+    app.areas.push(past_mark(inner));
     let width = inner.width.saturating_sub(1) as usize;
 
     // Two lines a hit: where it was, and what was found.
@@ -675,6 +732,8 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("a", "all"),
             ("T", "thinking"),
             ("/", "find"),
+            ("y", "copy"),
+            ("w", "write"),
             ("x", "export"),
             ("e", "raw"),
             ("c", "resume"),
@@ -696,11 +755,13 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
         View::Projects | View::Sessions => {
             vec![("↵", "open"), ("x", "export"), ("d", "delete"), ("space", "mark"), ("c", "resume"), ("s", "sort")]
         }
-        View::Memory | View::Config => vec![("e", "edit"), ("↵", "read"), ("d", "delete"), ("o", "reveal")],
-        View::Files => {
-            vec![("h/l", "fold"), ("e", "edit"), ("d", "delete"), ("o", "reveal"), ("s", "by size"), ("M", "secrets")]
+        View::Memory | View::Config => {
+            vec![("e", "edit"), ("↵", "read"), ("d", "delete"), ("y", "path"), ("Y", "copy text"), ("w", "write")]
         }
-        View::History => vec![("↵", "open session"), ("y", "copy prompt")],
+        View::Files => {
+            vec![("h/l", "fold"), ("e", "edit"), ("d", "delete"), ("Y", "copy text"), ("w", "write"), ("s", "by size")]
+        }
+        View::History => vec![("↵", "open session"), ("y", "copy prompt"), ("Y", "copy reply"), ("w", "write")],
         View::Stats => vec![("j/k", "scroll"), ("R", "reload")],
         View::Trash => vec![("u", "restore"), ("d", "delete forever"), ("X", "empty")],
     };
@@ -720,16 +781,20 @@ fn draw_footer(app: &mut App, frame: &mut Frame, area: Rect) {
             Mode::Filter | Mode::Find => "/",
             Mode::Command => ":",
             Mode::Grep => "search all sessions: ",
+            Mode::Write => "write to: ",
             Mode::Normal => "",
         };
+        let in_the_way = app.writing.as_ref().is_some_and(|w| w.over.is_some());
         let note = match (app.mode, app.readers.last()) {
             (Mode::Find, Some(r)) if !app.input.text.is_empty() => format!("{} lines ", r.matches.len()),
+            (Mode::Write, _) if in_the_way => " exists: ↵ writes over it ".to_string(),
             _ => String::new(),
         };
+        let note_color = if in_the_way { p.removed } else { p.faint };
         let lead_width = util::width(lead) as u16 + 1;
         let buf = frame.buffer_mut();
         buf.set_string(area.x + 1, area.y, lead, bar.fg(p.accent).add_modifier(Modifier::BOLD));
-        let room = area.width.saturating_sub(lead_width + 1) as usize;
+        let room = area.width.saturating_sub(lead_width + 1 + util::width(&note) as u16) as usize;
         let before: String = app.input.text.chars().take(app.input.cursor).collect();
         let skipped = util::width(&before).saturating_sub(room.saturating_sub(1));
         let shown: String = app
@@ -746,8 +811,8 @@ fn draw_footer(app: &mut App, frame: &mut Frame, area: Rect) {
             .collect();
         buf.set_stringn(area.x + lead_width, area.y, &shown, room, bar.fg(p.fg));
         if !note.is_empty() {
-            let w = note.len() as u16;
-            buf.set_string(area.right().saturating_sub(w), area.y, &note, bar.fg(p.faint));
+            let w = util::width(&note) as u16;
+            buf.set_string(area.right().saturating_sub(w), area.y, &note, bar.fg(note_color));
         }
         let x = area.x + lead_width + (util::width(&before) - skipped) as u16;
         frame.set_cursor_position(Position::new(x.min(area.right() - 1), area.y));
@@ -808,7 +873,9 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("u", "undo a delete"),
             ("space", "mark sessions"),
             ("c", "resume in claude"),
-            ("y Y", "copy path or block, resume command"),
+            ("y", "copy path, block or prompt"),
+            ("Y", "copy text, reply or resume command"),
+            ("w", "write a file, block or prompt elsewhere"),
             ("o O", "reveal in file manager, open"),
             ("M", "show secrets"),
             ("R", "reload"),
@@ -828,9 +895,23 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     ),
     (
         "looks",
-        &[("t", "choose a theme"), ("[ ]", "previous, next theme"), (":", "commands: theme, grep, mouse off, q")],
+        &[
+            ("t", "choose a theme"),
+            ("[ ]", "previous, next theme"),
+            ("< > =", "narrow, widen, reset the pane"),
+            (":", "commands: theme, grep, mouse off, q"),
+        ],
     ),
-    ("mouse", &[("click", "select; twice to open or fold"), ("wheel", "scroll, leaving the selection")]),
+    (
+        "mouse",
+        &[
+            ("click", "select; twice to open or fold"),
+            ("underlined", "click to copy"),
+            ("drag", "select text and copy it"),
+            ("border", "drag to resize; twice to reset"),
+            ("wheel", "scroll, leaving the selection"),
+        ],
+    ),
 ];
 
 fn popup_box(app: &App, buf: &mut Buffer, body: Rect, width: u16, height: u16, title: &str, color: Color) -> Rect {
@@ -859,6 +940,8 @@ fn put(buf: &mut Buffer, inner: Rect, lines: &[Line]) {
 fn draw_popup(app: &mut App, frame: &mut Frame, body: Rect) {
     let p = app.palette;
     let Some(popup) = app.popup.take() else { return };
+    // Only the popup's own text can be selected while it is up.
+    app.areas.clear();
     let key = |k: &str| span(k.to_string(), Style::default().fg(p.accent).add_modifier(Modifier::BOLD));
     let dim = |t: String| span(t, Style::default().fg(p.dim));
     let popup = match popup {
@@ -869,6 +952,7 @@ fn draw_popup(app: &mut App, frame: &mut Frame, body: Rect) {
                     section.to_uppercase(),
                     Style::default().fg(p.accent2).add_modifier(Modifier::BOLD),
                 )));
+                lines.push(Line::default());
                 for (keys, what) in *rows {
                     lines.push(Line::from(vec![key(&format!("  {keys:<13}")), dim(what.to_string())]));
                 }
@@ -880,6 +964,7 @@ fn draw_popup(app: &mut App, frame: &mut Frame, body: Rect) {
                 popup_box(app, frame.buffer_mut(), body, 60, lines.len() as u16 + 2, "keys · j/k scroll", p.accent);
             let scroll = scroll.min(lines.len().saturating_sub(inner.height as usize));
             put(frame.buffer_mut(), inner, &lines[scroll..]);
+            app.areas.push(inner);
             Popup::Help(scroll)
         }
         Popup::Themes { before, mut list } => {
@@ -934,6 +1019,7 @@ fn draw_popup(app: &mut App, frame: &mut Frame, body: Rect) {
                 ]),
             ];
             put(frame.buffer_mut(), inner, &lines);
+            app.areas.push(inner);
             Popup::Exported(path, size)
         }
     };

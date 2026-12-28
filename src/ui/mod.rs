@@ -1,16 +1,20 @@
 //! The terminal interface: what is on screen and what the keys do.
 
+mod content;
 mod draw;
 mod files;
+mod layout;
 pub mod markdown;
+mod mouse;
 mod pages;
 mod preview;
 mod reader;
+mod replies;
 #[cfg(test)]
 mod tests;
 pub mod text;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,11 +23,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
-use ratatui::layout::{Position, Rect};
-use ratatui::text::Line;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,6 +43,12 @@ use reader::Reader;
 
 /// The pause in typing after which a filtered list previews its selection.
 const SETTLE: Duration = Duration::from_millis(150);
+/// How often running sessions are looked for.
+const TICK: Duration = Duration::from_millis(1500);
+/// How long a notice stays.
+const NOTICE: Duration = Duration::from_secs(5);
+/// How far one key moves a border between panes, in columns.
+const NUDGE: u16 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
@@ -181,6 +188,8 @@ pub enum Mode {
     Command,
     Grep,
     Find,
+    /// Typing where to write something.
+    Write,
 }
 
 pub struct Node {
@@ -285,6 +294,8 @@ pub enum Msg {
     /// With the number of the reload, so that an older one is not heeded.
     Scan(usize, Scan),
     Loaded(PathBuf, Box<std::io::Result<Transcript>>),
+    /// A session's prompts and what came back for them.
+    Replies(PathBuf, ((u64, i64), Vec<replies::Exchange>)),
     Search(search::Found),
     Exported(Result<(PathBuf, u64), String>),
 }
@@ -295,6 +306,10 @@ pub enum Click {
     /// A list pane, with the item on each of its rows.
     Pane(usize),
     Row(usize, usize),
+    /// A value shown on screen that a click copies.
+    Copy(usize),
+    /// The border right of a pane.
+    Border(usize),
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -304,6 +319,9 @@ struct Config {
     sort: Sort,
     #[serde(default = "yes")]
     mouse: bool,
+    /// Pane widths of the views that have been resized.
+    #[serde(default)]
+    widths: BTreeMap<String, Vec<u16>>,
 }
 
 fn yes() -> bool {
@@ -341,7 +359,7 @@ pub struct App {
     pub trash: Vec<trash::Entry>,
 
     pub preview_scroll: usize,
-    preview: Option<(String, Vec<Line<'static>>)>,
+    preview: Option<(String, pages::Page)>,
     pub readers: Vec<Reader>,
     pub search: Option<SearchView>,
     pub popup: Option<Popup>,
@@ -363,6 +381,25 @@ pub struct App {
     /// Where each session is in `sessions`.
     by_path: HashMap<PathBuf, usize>,
 
+    widths: BTreeMap<String, Vec<u16>>,
+    /// The panes of the view, as last drawn.
+    shown: Vec<(usize, Rect)>,
+    /// The list the preview is about, which focusing the preview leaves be.
+    subject: usize,
+    pub drag: Option<mouse::Drag>,
+    /// Where text can be selected, and what a click copies, as last drawn.
+    areas: Vec<Rect>,
+    copyables: Vec<String>,
+    pub replies: replies::Replies,
+    /// A session whose replies are wanted once the selection has rested on it.
+    wanted: Option<(PathBuf, Instant)>,
+    /// Whether the pass over the disk has yet to come back.
+    sizing: bool,
+    writing: Option<content::Writing>,
+    pub clipboard: fn(&str) -> std::io::Result<&'static str>,
+    /// Work handed to other threads that has not come back.
+    waiting: usize,
+
     hits: Vec<(Rect, Click)>,
     /// Rows of list the last frame showed, for paging.
     page: usize,
@@ -380,10 +417,18 @@ pub struct App {
 
 impl App {
     pub fn new(env: Env, theme_override: Option<&str>) -> App {
-        let config: Config = fs::read(env.app_config.join("config.json"))
+        let mut config: Config = fs::read(env.app_config.join("config.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_else(|| Config { mouse: true, ..Config::default() });
+        // Widths from a file that has been edited wrong are not used.
+        config.widths.retain(|name, widths| {
+            VIEWS.iter().any(|&(view, n)| {
+                n == name
+                    && widths.len() == layout::defaults(view).len()
+                    && widths.iter().all(|w| (1..=1000).contains(w))
+            })
+        });
         let theme = theme::index_of(theme_override.or(config.theme.as_deref()).unwrap_or(theme::DEFAULT));
         let truecolor = theme::truecolor();
         let (tx, rx) = channel();
@@ -427,6 +472,18 @@ impl App {
             hold: false,
             reloads: 0,
             by_path: HashMap::new(),
+            widths: config.widths,
+            shown: vec![],
+            subject: 0,
+            drag: None,
+            areas: vec![],
+            copyables: vec![],
+            replies: replies::Replies::default(),
+            wanted: None,
+            sizing: false,
+            writing: None,
+            clipboard: external::copy,
+            waiting: 0,
             hits: vec![],
             page: 10,
             pending: None,
@@ -451,6 +508,7 @@ impl App {
         self.live = scan::live_sessions(&self.env);
         self.trash = trash::list(&self.env);
         self.history = read_history(&self.env);
+        self.replies.forget();
         self.build_tree();
         self.preview = None;
 
@@ -481,6 +539,7 @@ impl App {
             let _ = send(Scan::Done);
         });
 
+        self.sizing = true;
         let roots = self.env.roots();
         let home = self.env.home.clone();
         let tx = self.tx.clone();
@@ -527,6 +586,7 @@ impl App {
             }
             Scan::Done => self.scanning = 0,
             Scan::Sizes(measured) => {
+                self.sizing = false;
                 self.sizes = measured.sizes;
                 self.index = measured.index;
                 self.find_files();
@@ -539,7 +599,13 @@ impl App {
         match msg {
             Msg::Scan(reload, scan) if reload == self.reloads => self.on_scan(scan),
             Msg::Scan(..) => {}
+            Msg::Replies(path, read) => {
+                self.waiting = self.waiting.saturating_sub(1);
+                self.replies.keep(path, read);
+                self.preview = None;
+            }
             Msg::Loaded(path, result) => {
+                self.waiting = self.waiting.saturating_sub(1);
                 if let Some(r) = self.readers.iter_mut().rev().find(|r| r.path == path) {
                     r.set(*result);
                 }
@@ -553,10 +619,13 @@ impl App {
                     _ => {}
                 }
             }
-            Msg::Exported(result) => match result {
-                Ok((path, size)) => self.popup = Some(Popup::Exported(path, size)),
-                Err(e) => self.fail(format!("export failed: {e}")),
-            },
+            Msg::Exported(result) => {
+                self.waiting = self.waiting.saturating_sub(1);
+                match result {
+                    Ok((path, size)) => self.popup = Some(Popup::Exported(path, size)),
+                    Err(e) => self.fail(format!("export failed: {e}")),
+                }
+            }
         }
     }
 
@@ -570,11 +639,12 @@ impl App {
         if let Some(view) = &mut self.search {
             view.settle();
         }
+        self.read_wanted();
         if self.typed.is_some_and(|t| t.elapsed() >= SETTLE) {
             self.typed = None;
             changed = true;
         }
-        if self.tick.elapsed() > Duration::from_millis(1500) {
+        if self.tick.elapsed() > TICK {
             self.tick = Instant::now();
             let live = scan::live_sessions(&self.env);
             let same = live.len() == self.live.len()
@@ -590,12 +660,13 @@ impl App {
                 let stamp = reader::stamp(&r.path);
                 if stamp != r.stamp {
                     r.stamp = stamp;
+                    self.waiting += 1;
                     load(&self.tx, r.path.clone());
                 }
             }
         }
         if let Some((_, since, _)) = &self.toast
-            && since.elapsed() > Duration::from_secs(5)
+            && since.elapsed() > NOTICE
         {
             self.toast = None;
             changed = true;
@@ -605,6 +676,53 @@ impl App {
 
     pub fn busy(&self) -> bool {
         self.scanning > 0
+    }
+
+    /// The preview asks for a session's replies, or no longer does.
+    fn want_replies(&mut self, session: Option<&Path>) {
+        match session {
+            Some(path) if self.replies.loading.as_deref() == Some(path) => {}
+            Some(path) if self.wanted.as_ref().is_some_and(|(wanted, _)| wanted == path) => {}
+            Some(path) => self.wanted = Some((path.to_path_buf(), Instant::now())),
+            None => self.wanted = None,
+        }
+    }
+
+    /// Read them once the selection has rested: none are read for the lines
+    /// merely scrolled past, and only one session at a time.
+    fn read_wanted(&mut self) {
+        if self.replies.loading.is_some() || self.wanted.as_ref().is_none_or(|(_, since)| since.elapsed() < SETTLE) {
+            return;
+        }
+        let Some((path, _)) = self.wanted.take() else { return };
+        self.replies.loading = Some(path.clone());
+        self.waiting += 1;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let read = replies::load(&path);
+            let _ = tx.send(Msg::Replies(path, read));
+        });
+    }
+
+    /// How long the screen can wait for a key before `poll` has something to
+    /// do: not long while work is under way, else until the next thing due.
+    pub fn patience(&self) -> Duration {
+        let soon = Duration::from_millis(30);
+        if self.busy() || self.sizing || self.waiting > 0 || self.search.as_ref().is_some_and(|s| s.running) {
+            return soon;
+        }
+        let left = |since: Instant, span: Duration| span.saturating_sub(since.elapsed());
+        let mut wait = left(self.tick, TICK);
+        if let Some((_, since)) = &self.wanted {
+            wait = wait.min(left(*since, SETTLE));
+        }
+        if let Some(typed) = self.typed {
+            wait = wait.min(left(typed, SETTLE));
+        }
+        if let Some((_, since, _)) = &self.toast {
+            wait = wait.min(left(*since, NOTICE));
+        }
+        wait.max(Duration::from_millis(10))
     }
 
     fn sort_projects(&mut self) {
@@ -942,7 +1060,7 @@ impl App {
             return Some(r.path.clone());
         }
         match self.view {
-            View::Projects if self.pane == 0 => self.selected_project().map(|p| p.dir.clone()),
+            View::Projects if self.subject() == 0 => self.selected_project().map(|p| p.dir.clone()),
             View::Projects | View::Sessions => self.selected_session().map(|s| s.path.clone()),
             View::Memory | View::Config => self.selected_item().map(|i| i.path.clone()),
             View::Files => self.selected_node().map(|n| n.path.clone()),
@@ -1042,8 +1160,48 @@ impl App {
     // Actions
     // -----------------------------------------------------------------------
 
+    /// The list the preview is about: the one focused, or last focused.
+    pub fn subject(&self) -> usize {
+        if self.preview_focused() { self.subject } else { self.pane }
+    }
+
+    pub fn widths(&self) -> &[u16] {
+        self.widths.get(self.view_name()).map_or_else(|| layout::defaults(self.view), Vec::as_slice)
+    }
+
+    fn view_name(&self) -> &'static str {
+        VIEWS[self.view as usize].1
+    }
+
+    /// Put the border right of pane `left` at a column.
+    fn move_border(&mut self, left: usize, column: u16) {
+        if let Some(widths) = layout::moved(self.widths(), &self.shown, left, column) {
+            self.widths.insert(self.view_name().to_string(), widths);
+        }
+    }
+
+    /// Widen or narrow the focused pane. The last one has its border on the left.
+    fn nudge(&mut self, wider: bool) {
+        let last = self.pane + 1 == self.panes();
+        let Some(left) = self.pane.checked_sub(usize::from(last)) else { return };
+        let Some(&(_, area)) = self.shown.iter().find(|(i, _)| *i == left) else { return };
+        let edge = area.right().saturating_sub(1);
+        self.move_border(left, if wider != last { edge + NUDGE } else { edge.saturating_sub(NUDGE) });
+        self.save_config();
+    }
+
+    fn reset_widths(&mut self) {
+        self.widths.remove(self.view_name());
+        self.save_config();
+    }
+
     fn save_config(&mut self) {
-        let config = Config { theme: self.chosen_theme.clone(), sort: self.sort, mouse: self.mouse };
+        let config = Config {
+            theme: self.chosen_theme.clone(),
+            sort: self.sort,
+            mouse: self.mouse,
+            widths: self.widths.clone(),
+        };
         if let Ok(bytes) = serde_json::to_vec_pretty(&config) {
             let _ = util::write_private(&self.env.app_config.join("config.json"), &bytes);
         }
@@ -1088,12 +1246,13 @@ impl App {
         reader.hide_thinking = self.readers.last().is_some_and(|r| r.hide_thinking);
         reader.subagent = path.ancestors().any(|a| a.file_name().is_some_and(|n| n == "subagents"));
         self.readers.push(reader);
+        self.waiting += 1;
         load(&self.tx, path);
     }
 
     fn open_selected(&mut self) {
         match self.view {
-            View::Projects if self.pane == 0 => {
+            View::Projects if self.subject() == 0 => {
                 if !self.session_rows().is_empty() {
                     self.pane = 1;
                     self.project_sessions = List::default();
@@ -1213,7 +1372,7 @@ impl App {
         }
         let plan = if !self.readers.is_empty()
             || matches!(self.view, View::Sessions)
-            || (self.view == View::Projects && self.pane > 0)
+            || (self.view == View::Projects && self.subject() > 0)
         {
             // Ask again who is running: it may have changed.
             self.live = scan::live_sessions(&self.env);
@@ -1337,16 +1496,10 @@ impl App {
     fn run_export(&mut self, form: ExportForm) {
         let mut options = form.options;
         options.theme = theme::all()[form.theme].key.clone();
-        let mut out = PathBuf::from(form.path.text.trim());
-        if let Ok(rest) = out.strip_prefix("~") {
-            out = self.env.home.join(rest);
-        }
+        // Made absolute, so that a relative path cannot slip past the check below.
+        let mut out = self.typed_path(&form.path.text);
         if out.is_dir() {
             out = out.join(export::default_name(&form.title, &form.id));
-        }
-        // So that a relative path cannot slip past the check below.
-        if let Ok(absolute) = std::path::absolute(&out) {
-            out = absolute;
         }
         if self.env.claude_dirs.iter().any(|d| out.starts_with(d)) {
             return self.fail("save exports outside the Claude directory");
@@ -1358,6 +1511,7 @@ impl App {
                 .fail(format!("not writing over a file that is not an export: {}", util::tilde(&out, &self.env.home)));
         }
         self.say("exporting…");
+        self.waiting += 1;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = export::export(&form.session, &out, &options)
@@ -1374,7 +1528,7 @@ impl App {
             return;
         }
         let Some(mut path) = self.selected_path() else { return };
-        if self.view == View::Projects && self.pane == 0 {
+        if self.view == View::Projects && self.subject() == 0 {
             let index = path.join("memory/MEMORY.md");
             if !index.is_file() {
                 return self.fail("this project has no memory index");
@@ -1433,9 +1587,15 @@ impl App {
     }
 
     fn yank(&mut self, text: Option<String>) {
-        let Some(text) = text else { return self.fail("nothing to copy") };
-        match external::copy(&text) {
-            Ok(how) => self.say(format!("{how}: {}", util::one_line(&text, 60))),
+        let Some(text) = text.filter(|t| !t.is_empty()) else { return self.fail("nothing to copy") };
+        match (self.clipboard)(&text) {
+            Ok(how) => {
+                let more = match text.trim_end().lines().count() {
+                    0 | 1 => String::new(),
+                    n => format!(" · {n} lines"),
+                };
+                self.say(format!("{how}: {}{more}", util::one_line(&text, 60)));
+            }
             Err(e) => self.fail(format!("could not copy: {e}")),
         }
     }
@@ -1499,20 +1659,26 @@ impl App {
     // Keys and mouse
     // -----------------------------------------------------------------------
 
-    pub fn on_event(&mut self, event: Event) {
+    /// Says whether the screen may have changed.
+    pub fn on_event(&mut self, event: Event) -> bool {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 self.acted(false);
+                self.drag = None;
                 self.on_key(key);
             }
-            Event::Mouse(mouse) => self.on_mouse(mouse),
+            Event::Mouse(mouse) => return self.on_mouse(mouse),
             Event::Paste(text) => {
                 self.acted(false);
                 self.paste(&text);
             }
-            Event::Resize(..) => self.hold = false,
-            _ => {}
+            Event::Resize(..) => {
+                self.hold = false;
+                self.drag = None;
+            }
+            _ => return false,
         }
+        true
     }
 
     /// Something was done: a notice gives way to the key hints it covered,
@@ -1552,6 +1718,12 @@ impl App {
                     r.search(query);
                 }
             }
+            // A file in the way was confirmed for the path as it was.
+            Mode::Write => {
+                if let Some(writing) = &mut self.writing {
+                    writing.over = None;
+                }
+            }
             _ => {}
         }
     }
@@ -1568,6 +1740,14 @@ impl App {
                     r.search(None);
                 }
                 self.mode = Mode::Normal;
+                self.writing = None;
+            }
+            // Stays to be asked again when a file is in the way.
+            KeyCode::Enter if self.mode == Mode::Write => {
+                let text = self.input.text.clone();
+                if self.write(&text) {
+                    self.mode = Mode::Normal;
+                }
             }
             KeyCode::Enter => {
                 let text = self.input.text.clone();
@@ -1731,6 +1911,7 @@ impl App {
             KeyCode::Char('x') => self.ask_export(),
             KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(),
             KeyCode::Char('c') => self.resume(),
+            KeyCode::Char('w') => self.start_write(),
             KeyCode::Char('Y') => {
                 let command = self.resume_command();
                 self.yank(command);
@@ -1863,7 +2044,7 @@ impl App {
             }
             KeyCode::Char(' ') => {
                 if matches!(self.view, View::Projects | View::Sessions)
-                    && !(self.view == View::Projects && self.pane == 0)
+                    && !(self.view == View::Projects && self.subject() == 0)
                     && let Some(path) = self.selected_session().map(|s| s.path.clone())
                 {
                     if !self.marked.remove(&path) {
@@ -1897,9 +2078,20 @@ impl App {
                 };
                 self.yank(text);
             }
-            KeyCode::Char('Y') => {
-                let command = self.resume_command();
-                self.yank(command);
+            KeyCode::Char('Y') => match self.view {
+                View::Memory | View::Config | View::Files => self.copy_contents(),
+                View::History => self.copy_reply(),
+                _ => {
+                    let command = self.resume_command();
+                    self.yank(command);
+                }
+            },
+            KeyCode::Char('w') => self.start_write(),
+            KeyCode::Char('<') => self.nudge(false),
+            KeyCode::Char('>') => self.nudge(true),
+            KeyCode::Char('=') => {
+                self.reset_widths();
+                self.say("pane widths reset");
             }
             _ => {}
         }
@@ -2066,69 +2258,6 @@ impl App {
                     }
                 }
             }
-        }
-    }
-
-    fn on_mouse(&mut self, mouse: MouseEvent) {
-        let delta = match mouse.kind {
-            MouseEventKind::ScrollDown => Some(3),
-            MouseEventKind::ScrollUp => Some(-3),
-            MouseEventKind::Down(MouseButton::Left) => None,
-            // The pointer only passing over is nothing done.
-            _ => return,
-        };
-        self.acted(true);
-        let at = Position::new(mouse.column, mouse.row);
-        let under: Vec<Click> = self.hits.iter().filter(|(r, _)| r.contains(at)).map(|(_, c)| *c).collect();
-        let pane = under.iter().find_map(|c| match c {
-            Click::Pane(p) => Some(*p),
-            _ => None,
-        });
-        match delta {
-            Some(delta) => self.wheel(delta, pane),
-            None if self.popup.is_none() => {
-                let Some(&click) = under.iter().rev().find(|c| !matches!(c, Click::Pane(_))).or(under.first()) else {
-                    return;
-                };
-                let double = self
-                    .last_click
-                    .is_some_and(|(when, last)| last == click && when.elapsed() < Duration::from_millis(400));
-                self.last_click = Some((Instant::now(), click));
-                match click {
-                    Click::Tab(view) => self.goto(view),
-                    Click::Pane(p) => self.pane = p,
-                    Click::Row(p, item) => {
-                        if !self.readers.is_empty() {
-                            if let Some(r) = self.readers.last_mut() {
-                                r.pick(item);
-                                if double {
-                                    r.toggle();
-                                }
-                            }
-                        } else if let Some(s) = &mut self.search {
-                            s.list.pos = item;
-                            if double {
-                                self.open_hit();
-                            }
-                        } else {
-                            self.pane = p;
-                            let (list, len) = self.active();
-                            let changed = list.pos != item;
-                            list.pos = item.min(len.saturating_sub(1));
-                            if changed {
-                                self.preview_scroll = 0;
-                                if self.view == View::Projects && p == 0 {
-                                    self.project_sessions = List::default();
-                                }
-                            }
-                            if double {
-                                self.open_selected();
-                            }
-                        }
-                    }
-                }
-            }
-            None => {}
         }
     }
 

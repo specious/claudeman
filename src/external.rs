@@ -178,10 +178,47 @@ pub fn resume_command(id: &str, cwd: Option<&str>, config_dir: Option<&Path>) ->
     line + "claude --resume " + &id
 }
 
-/// Put text on the clipboard. Over SSH, or with no clipboard program, the
-/// terminal is asked to do it (OSC 52).
+/// Put text on the clipboard of whoever is looking.
+///
+/// Inside tmux that is the client attached now, which may be on another machine
+/// than the programs here, and tmux is asked to send it there: an OSC 52 of our
+/// own it drops unless `set-clipboard` is `on`. Otherwise it is this machine's
+/// clipboard, or over SSH the terminal is asked to take it (OSC 52).
 pub fn copy(text: &str) -> io::Result<&'static str> {
-    let remote = std::env::var_os("SSH_CONNECTION").is_some();
+    // A tmux server started from an SSH login hands SSH_CONNECTION to every pane
+    // ever after, so inside tmux it says nothing about where the reader is.
+    let tmux = std::env::var_os("TMUX").is_some();
+    let local = std::env::var_os("SSH_CONNECTION").is_none() && to_program(text);
+    if tmux && feed(&["tmux", "load-buffer", "-w", "-"], text.as_bytes()) {
+        return Ok(if local { "copied" } else { "copied through tmux" });
+    }
+    if local {
+        return Ok("copied");
+    }
+    let sequence = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+    let mut out = io::stdout();
+    out.write_all(sequence.as_bytes())?;
+    out.flush()?;
+    Ok("copied through the terminal")
+}
+
+/// Hand `input` to a program and say whether it took it.
+fn feed(program: &[&str], input: &[u8]) -> bool {
+    let spawned = Command::new(program[0])
+        .args(&program[1..])
+        // Without a locale, pbcopy takes text for Mac Roman.
+        .env("LC_CTYPE", "UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = spawned else { return false };
+    let wrote = child.stdin.take().map(|mut i| i.write_all(input));
+    matches!(wrote, Some(Ok(()))) && child.wait().is_ok_and(|s| s.success())
+}
+
+/// Put text on this system's clipboard with whichever program does that.
+fn to_program(text: &str) -> bool {
     let mut input = Cow::Borrowed(text);
     let programs: &[&[&str]] = if cfg!(target_os = "macos") {
         &[&["pbcopy"]]
@@ -197,28 +234,7 @@ pub fn copy(text: &str) -> io::Result<&'static str> {
     } else {
         &[&["wl-copy"], &["xclip", "-selection", "clipboard"], &["xsel", "--clipboard", "--input"]]
     };
-    if !remote {
-        for program in programs {
-            let spawned = Command::new(program[0])
-                .args(&program[1..])
-                // Without a locale, pbcopy takes text for Mac Roman.
-                .env("LC_CTYPE", "UTF-8")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            let Ok(mut child) = spawned else { continue };
-            let wrote = child.stdin.take().map(|mut i| i.write_all(input.as_bytes()));
-            if matches!(wrote, Some(Ok(()))) && child.wait().is_ok_and(|s| s.success()) {
-                return Ok("copied");
-            }
-        }
-    }
-    let sequence = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
-    let mut out = io::stdout();
-    out.write_all(sequence.as_bytes())?;
-    out.flush()?;
-    Ok("copied through the terminal")
+    programs.iter().any(|program| feed(program, input.as_bytes()))
 }
 
 /// Continue a session in Claude Code, in the directory it ran in. The terminal

@@ -171,7 +171,16 @@ bun scripts/demo-home.js <dir>       # that made-up home, to try things on
 bun scripts/sync-obsession.js        # retake themes and styles from ../obsession
 ```
 
-To release, push a `v*` tag that matches the version in `Cargo.toml`. The Release workflow, run by hand with no tag, builds every archive without publishing anything.
+### Releasing
+
+Note changes under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md) as you make them. Then:
+
+```sh
+bun scripts/release.js minor     # or patch, major, 1.2.3: writes and commits the version
+bun scripts/release.js publish   # shows the notes, asks, tags and pushes
+```
+
+The tag starts the Release workflow, which builds every archive and publishes them with that version's notes. Run by hand with no tag, the workflow builds everything and publishes nothing.
 
 The formats Claude Code writes are not documented and change between releases. A record claudeman doesn't recognise is skipped, so if something is missing from a session, `e` shows the file itself.
 

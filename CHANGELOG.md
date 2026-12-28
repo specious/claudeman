@@ -5,6 +5,8 @@ its release on GitHub.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-27
+
 ### Added
 
 - Click an underlined value to copy it: a session's id, directory, branch or file, and the paths in other previews.

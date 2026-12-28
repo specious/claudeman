@@ -450,7 +450,7 @@ fn draw_tool(tool: &Tool, open: bool, p: &Palette, width: usize, cwd: Option<&st
         }
     }
     for image in &tool.images {
-        let note = format!("  ⎿  🖼 {} · {}", image.media_type, util::size(image.data.len() as u64 * 3 / 4));
+        let note = format!("  ⎿  🖼 {} · {}", image.media_type, util::size(image.bytes));
         out.push(Line::from(span(note, Style::default().fg(p.accent3))));
     }
     out
@@ -487,7 +487,7 @@ fn draw(block: &Block, open: bool, p: &Palette, width: usize, cwd: Option<&str>)
                 lines.push(more(hidden, open, p, "▏ "));
             }
             for image in images {
-                let note = format!("▏ 🖼 {} · {}", image.media_type, util::size(image.data.len() as u64 * 3 / 4));
+                let note = format!("▏ 🖼 {} · {}", image.media_type, util::size(image.bytes));
                 lines.push(Line::from(span(note, Style::default().fg(p.accent3))));
             }
             let mut lines: Vec<Line> = lines.into_iter().map(|l| fill(l, width, tint)).collect();

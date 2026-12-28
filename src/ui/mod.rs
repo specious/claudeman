@@ -1,6 +1,7 @@
 //! The terminal interface: what is on screen and what the keys do.
 
 mod draw;
+mod files;
 pub mod markdown;
 mod pages;
 mod preview;
@@ -276,8 +277,8 @@ pub enum Scan {
     Found(Vec<Project>, Vec<Session>, Vec<Item>, Vec<Item>),
     Session(Box<Scanned>),
     Done,
-    /// Disk use of everything under the roots, and what the filter calls each.
-    Sizes(HashMap<PathBuf, u64>, Vec<Named>),
+    /// Disk use under the roots, and what the filter calls everything there.
+    Sizes(Box<files::Measured>),
 }
 
 pub enum Msg {
@@ -286,13 +287,6 @@ pub enum Msg {
     Loaded(PathBuf, Box<std::io::Result<Transcript>>),
     Search(search::Found),
     Exported(Result<(PathBuf, u64), String>),
-}
-
-/// A file as the filter of the files view knows it.
-pub struct Named {
-    path: PathBuf,
-    name: String,
-    lower: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -339,7 +333,7 @@ pub struct App {
     pub tree: Vec<Node>,
     /// What the filter of the files view matched, anywhere under the roots.
     pub found: Vec<Node>,
-    index: Vec<Named>,
+    index: files::Index,
     /// When the filter last changed: previews wait for typing to pause.
     pub typed: Option<Instant>,
     pub sizes: HashMap<PathBuf, u64>,
@@ -411,7 +405,7 @@ impl App {
             config: vec![],
             tree: vec![],
             found: vec![],
-            index: vec![],
+            index: files::Index::default(),
             typed: None,
             sizes: HashMap::new(),
             history: vec![],
@@ -491,12 +485,7 @@ impl App {
         let home = self.env.home.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let mut sizes = HashMap::new();
-            for root in &roots {
-                measure(&root.path, &mut sizes);
-            }
-            let names = name_all(&roots, &home, &sizes);
-            let _ = tx.send(Msg::Scan(reload, Scan::Sizes(sizes, names)));
+            let _ = tx.send(Msg::Scan(reload, Scan::Sizes(Box::new(files::measure(&roots, &home)))));
         });
     }
 
@@ -537,9 +526,9 @@ impl App {
                 }
             }
             Scan::Done => self.scanning = 0,
-            Scan::Sizes(sizes, names) => {
-                self.sizes = sizes;
-                self.index = names;
+            Scan::Sizes(measured) => {
+                self.sizes = measured.sizes;
+                self.index = measured.index;
                 self.find_files();
                 self.preview = None;
             }
@@ -747,38 +736,52 @@ impl App {
         // those are few is each name scored letter by letter.
         let exact = filter.chars().any(char::is_uppercase);
         let words: Vec<&str> = filter.split_whitespace().collect();
-        let mut rest: Vec<&Named> = Vec::new();
-        let mut scored: Vec<(i64, usize, &PathBuf, &String)> = Vec::new();
-        for file in &self.index {
-            let hay = if exact { &file.name } else { &file.lower };
+        let index = &self.index;
+        let mut rest: Vec<usize> = Vec::new();
+        let mut scored: Vec<(i64, usize, usize)> = Vec::new();
+        let mut folded = String::new();
+        for at in 0..index.len() {
+            let name = index.name(at);
+            let hay = if exact {
+                name
+            } else {
+                folded.clear();
+                if name.is_ascii() {
+                    folded.push_str(name);
+                    folded.make_ascii_lowercase();
+                } else {
+                    folded.push_str(&name.to_lowercase());
+                }
+                &folded
+            };
             let file_name = hay.rfind('/').map_or(0, |i| i + 1);
             let score = words.iter().try_fold(10_000, |score, word| {
-                let at = hay.rfind(word)?;
-                let starts_word = hay[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
-                Some(score + i64::from(at >= file_name) * 200 + i64::from(starts_word) * 100)
+                let found = hay.rfind(word)?;
+                let starts_word = hay[..found].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+                Some(score + i64::from(found >= file_name) * 200 + i64::from(starts_word) * 100)
             });
             match score {
-                Some(score) => scored.push((score, file.name.len(), &file.path, &file.name)),
-                None => rest.push(file),
+                Some(score) => scored.push((score, name.len(), at)),
+                None => rest.push(at),
             }
         }
         if scored.len() < SHOWN {
             // Tens of thousands of names: score them on every core.
-            scored.par_extend(
-                rest.par_iter().filter_map(|file| {
-                    Some((util::fuzzy(&filter, &file.name)?, file.name.len(), &file.path, &file.name))
-                }),
-            );
+            scored.par_extend(rest.par_iter().filter_map(|&at| {
+                let name = index.name(at);
+                Some((util::fuzzy(&filter, name)?, name.len(), at))
+            }));
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then_with(|| index.name(a.2).cmp(index.name(b.2))));
         self.found = scored
             .into_iter()
-            .filter_map(|(_, _, path, name)| {
-                let meta = fs::symlink_metadata(path).ok()?;
+            .filter_map(|(_, _, at)| {
+                let path = index.path(at);
+                let meta = fs::symlink_metadata(&path).ok()?;
                 Some(Node {
-                    name: util::sanitize(name),
+                    name: util::sanitize(index.name(at)),
                     dir: meta.is_dir(),
-                    path: path.clone(),
+                    path,
                     depth: 0,
                     open: false,
                     root: None,
@@ -972,7 +975,10 @@ impl App {
             .collect();
         if self.sort == Sort::Size {
             let size = |n: &Node| {
-                self.sizes.get(&n.path).copied().unwrap_or_else(|| fs::metadata(&n.path).map_or(0, |m| m.len()))
+                self.sizes
+                    .get(&n.path)
+                    .copied()
+                    .unwrap_or_else(|| fs::metadata(&n.path).map_or(0, |m| util::allocated(&m)))
             };
             nodes.sort_by_cached_key(|n| (std::cmp::Reverse(size(n)), n.name.clone()));
         } else {
@@ -2142,40 +2148,12 @@ fn is_export(path: &Path) -> bool {
 fn load(tx: &Sender<Msg>, path: PathBuf) {
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let result = transcript::load(&path);
+        let mut result = transcript::load(&path);
+        if let Ok(transcript) = &mut result {
+            transcript.forget_images();
+        }
         let _ = tx.send(Msg::Loaded(path, Box::new(result)));
     });
-}
-
-/// What the files filter matches each path by: its place under its root.
-fn name_all(roots: &[Root], home: &Path, sizes: &HashMap<PathBuf, u64>) -> Vec<Named> {
-    sizes
-        .keys()
-        .filter_map(|path| {
-            // The deepest root holding it names it best.
-            let root = roots.iter().filter(|r| path.starts_with(&r.path)).max_by_key(|r| r.path.as_os_str().len())?;
-            let inside = path.strip_prefix(&root.path).ok()?.to_string_lossy().replace('\\', "/");
-            let name = match (root.label, inside.is_empty()) {
-                (_, true) => util::tilde(path, home),
-                ("config", _) => inside,
-                (label, _) => format!("{label}: {inside}"),
-            };
-            Some(Named { path: path.clone(), lower: name.to_lowercase(), name })
-        })
-        .collect()
-}
-
-/// Disk use of every folder under `path`.
-fn measure(path: &Path, sizes: &mut HashMap<PathBuf, u64>) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
-    let mut total = util::allocated(&meta);
-    if meta.is_dir() {
-        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-            total += measure(&entry.path(), sizes);
-        }
-    }
-    sizes.insert(path.to_path_buf(), total);
-    total
 }
 
 fn read_history(env: &Env) -> Vec<Typed> {

@@ -50,6 +50,8 @@ pub enum PromptKind {
 pub struct Image {
     pub media_type: String,
     pub data: String,
+    /// Roughly how large the picture is, which outlasts `data`.
+    pub bytes: u64,
 }
 
 #[derive(Debug)]
@@ -147,10 +149,9 @@ fn images_in(content: &Value) -> Vec<Image> {
         .flatten()
         .filter(|b| b["type"] == "image")
         .filter_map(|b| {
-            Some(Image {
-                media_type: b["source"]["media_type"].as_str()?.to_string(),
-                data: b["source"]["data"].as_str()?.to_string(),
-            })
+            let data = b["source"]["data"].as_str()?.to_string();
+            let bytes = data.len() as u64 * 3 / 4;
+            Some(Image { media_type: b["source"]["media_type"].as_str()?.to_string(), data, bytes })
         })
         .collect()
 }
@@ -647,6 +648,18 @@ fn sidecar_of(path: &Path) -> PathBuf {
 }
 
 impl Transcript {
+    /// Let go of the pictures themselves, which a terminal cannot show.
+    pub fn forget_images(&mut self) {
+        for block in &mut self.blocks {
+            let images = match &mut block.kind {
+                Kind::Prompt { images, .. } => images,
+                Kind::Tool(tool) => &mut tool.images,
+                _ => continue,
+            };
+            images.iter_mut().for_each(|i| i.data = String::new());
+        }
+    }
+
     /// The block that shows a record: by its id, else the last one written
     /// before its line.
     pub fn block_at(&self, uuid: &str, line: usize) -> Option<usize> {
@@ -713,7 +726,8 @@ pub fn load(path: &Path) -> std::io::Result<Transcript> {
         spills: sidecar_of(path).join("tool-results"),
     };
     let mut seen = HashSet::new();
-    for line in &lines {
+    // Each record is let go once its blocks are made.
+    for line in lines {
         let v = &line.value;
         if v["isSidechain"] == true && !subagent {
             continue;
@@ -723,7 +737,7 @@ pub fn load(path: &Path) -> std::io::Result<Transcript> {
         {
             continue;
         }
-        builder.take(line);
+        builder.take(&line);
     }
     Ok(Transcript { meta, blocks: builder.blocks })
 }

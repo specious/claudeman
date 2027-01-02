@@ -5,6 +5,8 @@ its release on GitHub.
 
 ## Unreleased
 
+## 0.3.0 - 2027-01-02
+
 ### Added
 
 - Git worktrees are listed under their repository, whose row stands for the sessions of all of them, including worktrees since removed. `za`, `zM` and `zR` fold them; `:worktrees apart` lists each folder on its own. A session of a removed worktree is resumed in the repository.

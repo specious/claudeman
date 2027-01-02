@@ -100,7 +100,7 @@ impl Retention {
             days = days.max(self.desktop);
         }
         let ends = mtime.saturating_add((days as i64).saturating_mul(DAY));
-        (days < FOREVER).then(|| (ends - now).max(0) / DAY)
+        (days < FOREVER).then_some((ends - now).max(0) / DAY)
     }
 }
 

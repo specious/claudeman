@@ -1,5 +1,6 @@
 //! What the side panel says about the selection, and the statistics page.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,13 +10,16 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
+use super::draw::SOON;
 use super::markdown;
 use super::preview;
 use super::replies;
 use super::text::{para, plain, row, span, wrap};
 use super::{App, View};
+use crate::cleanup::{Category, Kind};
 use crate::library;
-use crate::scan::{Project, Session};
+use crate::retention;
+use crate::scan::{Project, Session, Summary};
 use crate::stats;
 use crate::theme::Palette;
 use crate::util;
@@ -47,6 +51,13 @@ impl Page {
     }
 
     fn extend(&mut self, lines: impl IntoIterator<Item = Line<'static>>) {
+        self.lines.extend(lines);
+    }
+
+    /// Lines that a click copies `value` from.
+    fn copies(&mut self, lines: Vec<Line<'static>>, value: String) {
+        let from = self.lines.len();
+        self.copy.extend((from..from + lines.len()).map(|at| (at, value.clone())));
         self.lines.extend(lines);
     }
 
@@ -129,6 +140,9 @@ fn session_page(app: &App, s: &Session, width: usize) -> Page {
             format!("{} → {} ({} ago)", util::date_time(x.started), util::date_time(x.ended), util::age(x.ended));
         out.field("when", span_text, p, width);
     }
+    if !app.live.contains_key(&s.id) {
+        out.field("ended", x.ending.label(), p, width);
+    }
     if !x.models.is_empty() {
         let version = x.version.as_ref().map(|v| format!(" · v{v}")).unwrap_or_default();
         out.field("model", x.models.join(", ") + &version, p, width);
@@ -158,6 +172,17 @@ fn session_page(app: &App, s: &Session, width: usize) -> Page {
         p,
         width,
     );
+    if x.context_peak > 0 {
+        let mut context = format!("{} tokens at the end", util::count(x.context));
+        if x.context_peak > x.context {
+            context += &format!(" · {} at most", util::count(x.context_peak));
+        }
+        if x.compactions > 0 {
+            let times = util::plural(x.compactions.into(), "time", "times");
+            context += &format!(" · compacted {times}");
+        }
+        out.field("context", context, p, width);
+    }
     let mut spent = Vec::new();
     if let Some(cost) = x.cost {
         spent.push(format!("${cost:.2}"));
@@ -171,6 +196,17 @@ fn session_page(app: &App, s: &Session, width: usize) -> Page {
     if !spent.is_empty() {
         out.field("spent", spent.join(" · "), p, width);
     }
+    if let Some(changes) = changes(x) {
+        out.field("changed", changes, p, width);
+    }
+    if app.is_kept(&s.id) {
+        out.field("kept", "claudeman holds its files; it outlasts a cleanup", p, width);
+    } else if let Some(days) = app.days_left(s) {
+        let color = if days <= SOON { p.removed } else { p.fg };
+        let when = if days == 0 { "at any time now".into() } else { format!("in {days} days") };
+        let text = format!("Claude Code may delete it {when} · K keeps it");
+        out.lines.extend(field("cleanup", &text, Style::default().fg(color), p, width));
+    }
     out.field("on disk", format!("{} ({} transcript)", util::size(s.disk), util::size(s.size)), p, width);
     out.copyable("file", util::tilde(&s.path, &app.env.home), s.path.display().to_string(), p, width);
 
@@ -179,6 +215,36 @@ fn session_page(app: &App, s: &Session, width: usize) -> Page {
         tools.sort_by(|a, b| b.1.cmp(a.1));
         let text = tools.iter().take(8).map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(" · ");
         out.field("tools", text, p, width);
+    }
+    if app.reply_above {
+        last_reply(&mut out, x, p, width);
+    }
+    if !x.commits.is_empty() || !x.pushed.is_empty() || x.unfound > 0 {
+        out.heading("commits", p, width);
+        for commit in &x.commits {
+            let amended = if commit.amended { "  (amended)" } else { "" };
+            let short = commit.sha.get(..7).unwrap_or(&commit.sha);
+            let spans = [
+                span(short.to_string(), Style::default().fg(p.accent3).add_modifier(Modifier::UNDERLINED)),
+                Span::raw(" "),
+                span(util::sanitize(&commit.subject) + amended, Style::default().fg(p.fg)),
+            ];
+            let lines = wrap(&spans, width, &[], &[Span::raw("        ")], false);
+            out.copies(lines, commit.sha.clone());
+        }
+        if x.unfound > 0 {
+            let what = util::plural(x.unfound.into(), "git commit command", "git commit commands");
+            let text = format!("{what} with no commit to be found now");
+            out.extend(para(&text, Style::default().fg(p.faint), width, 0));
+        }
+        if !x.pushed.is_empty() {
+            let text = format!("pushed {}", util::sanitize(&x.pushed.join(", ")));
+            out.extend(para(&text, Style::default().fg(p.dim), width, 0));
+        }
+    }
+    if !x.files.is_empty() || !x.noticed.is_empty() {
+        out.heading("files changed", p, width);
+        files_changed(&mut out, app, x, width);
     }
     if !x.prompts.is_empty() {
         out.heading("prompts", p, width);
@@ -193,29 +259,190 @@ fn session_page(app: &App, s: &Session, width: usize) -> Page {
             out.push(Line::from(span(format!("  … {more} more"), Style::default().fg(p.faint))));
         }
     }
-    if let Some(reply) = &x.last_reply {
-        out.heading("last reply", p, width);
-        out.extend(markdown::render(reply, p, width, 0));
+    if !app.reply_above {
+        last_reply(&mut out, x, p, width);
     }
     out
 }
 
-fn project_page(app: &App, project: &Project, width: usize) -> Page {
+fn last_reply(out: &mut Page, x: &Summary, p: &Palette, width: usize) {
+    if let Some(reply) = &x.last_reply {
+        out.heading("last reply", p, width);
+        out.extend(markdown::render(reply, p, width, 0));
+    }
+}
+
+/// How much a session changed, in one line.
+fn changes(x: &Summary) -> Option<String> {
+    let mut parts = Vec::new();
+    if !x.files.is_empty() {
+        let added: u64 = x.files.iter().map(|f| u64::from(f.added)).sum();
+        let removed: u64 = x.files.iter().map(|f| u64::from(f.removed)).sum();
+        parts.push(util::plural(x.files.len() as u64, "file", "files"));
+        parts.push(format!("+{added} −{removed}"));
+    }
+    if !x.commits.is_empty() {
+        parts.push(util::plural(x.commits.len() as u64, "commit", "commits"));
+    }
+    if !x.pushed.is_empty() {
+        parts.push("pushed".into());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// Each file with what changed in it. Scratch files outside the session's own
+/// directory are only counted.
+fn files_changed(out: &mut Page, app: &App, x: &Summary, width: usize) {
     let p = &app.palette;
+    let cwd = x.cwd.as_deref().map(Path::new);
+    let mine = |path: &Path| cwd.is_some_and(|c| path.starts_with(c));
+    let (scratch, mut files): (Vec<_>, Vec<_>) =
+        x.files.iter().partition(|f| util::is_temporary(Path::new(&f.path)) && !mine(Path::new(&f.path)));
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let shown = |path: &str| {
+        let path = Path::new(path);
+        match cwd.and_then(|c| path.strip_prefix(c).ok()) {
+            Some(rest) => rest.display().to_string(),
+            None => util::tilde(path, &app.env.home),
+        }
+    };
+    for file in files {
+        let counts = [
+            span(if file.created { "new " } else { "" }, Style::default().fg(p.faint)),
+            span(format!("+{}", file.added), Style::default().fg(p.added)),
+            span(format!(" −{}", file.removed), Style::default().fg(p.removed)),
+        ];
+        let room = width.saturating_sub(super::text::spans_width(&counts) + 1);
+        let name = util::fit_left(&util::sanitize(&shown(&file.path)), room);
+        let line = row(vec![span(name, Style::default().fg(p.fg))], counts.to_vec(), width);
+        out.copies(vec![line], file.path.clone());
+    }
+    if !scratch.is_empty() {
+        let what = util::plural(scratch.len() as u64, "temporary file", "temporary files");
+        out.extend(para(&format!("and {what}"), Style::default().fg(p.faint), width, 0));
+    }
+    if !x.noticed.is_empty() {
+        out.gap();
+        let about = "Also changed on disk while it ran, by a command or by something else:";
+        out.extend(para(about, Style::default().fg(p.dim), width, 0));
+        let mut noticed: Vec<&String> = x.noticed.iter().collect();
+        noticed.sort();
+        for path in noticed {
+            let name = util::fit_left(&util::sanitize(&shown(path)), width);
+            out.copies(vec![Line::from(span(name, Style::default().fg(p.fg)))], path.clone());
+        }
+    }
+}
+
+fn category_page(app: &App, category: &Category, width: usize) -> Page {
+    let p = &app.palette;
+    let mut out = title(&category.name, p, width);
+    out.push(Line::default());
+    out.extend(para(category.about, Style::default().fg(p.fg), width, 0));
+    out.push(Line::default());
+    out.field("items", category.items.len().to_string(), p, width);
+    out.field("on disk", util::size(category.size()), p, width);
+    if category.kind != Kind::Removed {
+        out.push(Line::default());
+        let how = "d moves them all to claudeman's trash, where u can bring them back; the room is freed when you \
+                   empty it (X in view 8). ↵ looks through them first, and space marks some.";
+        out.extend(para(how, Style::default().fg(p.dim), width, 0));
+    }
+
+    out.heading("Claude Code's own cleanup", p, width);
+    let days = app.retention.days;
+    let text = match days {
+        None => "Paused: a settings file does not parse, or its cleanupPeriodDays is not a number of days.".to_string(),
+        Some(days) if app.retention.off() => {
+            format!("Off: cleanupPeriodDays is {days}. Sessions stay until you delete them.")
+        }
+        Some(days) => format!(
+            "It deletes sessions, and the files filed with them, {days} days after they were last written. A turns \
+             that off; K on a session keeps that one."
+        ),
+    };
+    let color = if app.retention.off() { p.fg } else { p.removed };
+    out.extend(para(&text, Style::default().fg(color), width, 0));
+    if app.retention.source == retention::Source::Managed {
+        out.extend(para("Your organization's settings decide this.", Style::default().fg(p.dim), width, 0));
+    }
+    if let Some(days) = days {
+        for (project, shorter) in app.own_periods.iter().filter(|(_, own)| *own < days) {
+            let text =
+                format!("{project} sets {shorter} days. Running claude there cleans up every project after that long.");
+            out.push(Line::default());
+            out.extend(para(&text, Style::default().fg(p.removed), width, 0));
+        }
+    }
+    out
+}
+
+fn cleanup_page(app: &App, width: usize) -> Page {
+    let p = &app.palette;
+    let empty = |text: &str| Page::of(vec![Line::from(span(text.to_string(), Style::default().fg(p.faint)))]);
+    let Some(category) = app.selected_category() else { return empty("nothing to clean up") };
+    if app.subject() == 0 {
+        return category_page(app, category, width);
+    }
+    if let Some(s) = app.selected_session() {
+        return session_page(app, s, width);
+    }
+    let Some((_, item)) = app.selected_candidate() else { return empty("nothing matches") };
+    if category.kind == Kind::Removed {
+        let mut out = title(&util::sanitize(&item.name), p, width);
+        out.push(Line::default());
+        out.field("last used", format!("{} ({} ago)", util::date_time(item.mtime), util::age(item.mtime)), p, width);
+        out.field("kept", util::size(item.size), p, width);
+        out.heading("u puts it back", p, width);
+        return out;
+    }
+    let mut out = file_head(&item.path, category.about, app, width);
+    out.extend(preview::file(&item.path, p, width, app.reveal));
+    out
+}
+
+/// The sessions filed under a project's own folder.
+fn sessions_in<'a>(app: &'a App, project: &'a Project) -> impl Iterator<Item = &'a Session> {
+    app.sessions.iter().filter(move |s| s.path.parent() == Some(project.dir.as_path()))
+}
+
+fn project_page(app: &App, at: usize, width: usize) -> Page {
+    let p = &app.palette;
+    let project = &app.projects[at];
     let mut out = title(&project.label.clone(), p, width);
     out.push(Line::default());
-    let sessions: Vec<&Session> = app.sessions.iter().filter(|s| s.project == project.name).collect();
+    // A repository's row stands for its worktrees too.
+    let sessions: Vec<&Session> = app.members(at).flat_map(|i| sessions_in(app, &app.projects[i])).collect();
+    if let Some(w) = &project.worktree {
+        let repo = app.project_label(&w.repo);
+        out.field("worktree", format!("{} of {repo}", w.name), p, width);
+        let newest = sessions.iter().max_by_key(|s| s.when());
+        if let Some(branch) = newest.and_then(|s| s.summary.as_ref()?.branch.clone()) {
+            out.copyable("branch", branch.clone(), branch, p, width);
+        }
+    }
     if let Some(cwd) = &project.cwd {
-        let gone = if project.gone { "  (no longer there)" } else { "" };
+        let gone = match (project.gone, &project.worktree) {
+            (true, Some(_)) => "  (removed)",
+            (true, None) => "  (no longer there)",
+            _ => "",
+        };
         out.copyable("directory", util::tilde(Path::new(cwd), &app.env.home) + gone, cwd.clone(), p, width);
     }
-    out.copyable("folder", project.name.clone(), project.dir.display().to_string(), p, width);
+    if !project.stand_in {
+        out.copyable("folder", project.name.clone(), project.dir.display().to_string(), p, width);
+    }
     if let Some(alias) = &project.alias {
         out.copyable("alias of", util::tilde(Path::new(alias), &app.env.home), alias.clone(), p, width);
     }
-    out.field("sessions", sessions.len().to_string(), p, width);
+    let own = sessions_in(app, project).count();
+    let count = match sessions.len() - own {
+        0 => own.to_string(),
+        under => format!("{} · {under} of them in worktrees", sessions.len()),
+    };
+    out.field("sessions", count, p, width);
     out.field("memories", project.memories.to_string(), p, width);
-    let disk = app.sizes.get(&project.dir).copied().unwrap_or_default();
+    let disk: u64 = app.members(at).filter_map(|i| app.sizes.get(&app.projects[i].dir)).sum();
     out.field("on disk", util::size(disk), p, width);
     let read: Vec<_> = sessions.iter().filter_map(|s| s.summary.as_ref()).collect();
     let started = read.iter().map(|x| x.started).filter(|&t| t > 0).min().unwrap_or(0);
@@ -243,8 +470,32 @@ fn project_page(app: &App, project: &Project, width: usize) -> Page {
     if working > 0 {
         out.field("working", util::duration(working), p, width);
     }
-    let index = project.dir.join("memory/MEMORY.md");
-    if index.is_file() {
+    if !app.worktrees_of(at).is_empty() {
+        out.heading("worktrees", p, width);
+        for &i in app.worktrees_of(at) {
+            let under = &app.projects[i];
+            let Some(w) = &under.worktree else { continue };
+            let newest = sessions_in(app, under).map(Session::when).max().unwrap_or(0);
+            let count = util::plural(sessions_in(app, under).count() as u64, "session", "sessions");
+            let removed = if under.gone { "removed  " } else { "" };
+            let color = if under.gone { p.faint } else { p.fg };
+            let line = row(
+                vec![
+                    span("⎇ ", Style::default().fg(p.faint)),
+                    span(util::sanitize(&w.name), Style::default().fg(color)),
+                ],
+                vec![
+                    span(removed, Style::default().fg(p.faint)),
+                    span(count, Style::default().fg(p.dim)),
+                    span(format!("{:>5}", util::age(newest)), Style::default().fg(p.faint)),
+                ],
+                width,
+            );
+            let path = under.cwd.clone().unwrap_or_else(|| under.dir.display().to_string());
+            out.copies(vec![line], path);
+        }
+    }
+    if let Some(index) = app.memory_index(at) {
         out.heading("MEMORY.md  (e edits)", p, width);
         out.extend(preview::file(&index, p, width, app.reveal));
     }
@@ -326,6 +577,13 @@ pub fn preview_key(app: &App) -> String {
             .map(|s| format!("{}{}{}", s.path.display(), s.summary.is_some(), app.live.contains_key(&s.id))),
         View::History => app.selected_history().map(|h| format!("{}{}", h.ts, h.session)),
         View::Stats => Some("stats".into()),
+        View::Cleanup if app.subject() == 0 => {
+            app.selected_category().map(|c| format!("{:?}{}{}", c.kind, c.items.len(), c.size()))
+        }
+        View::Cleanup => app.selected_candidate().map(|(_, c)| {
+            let read = app.selected_session().is_some_and(|s| s.summary.is_some());
+            format!("{}{read}", c.path.display())
+        }),
         _ => app.selected_path().map(|p| p.display().to_string()),
     };
     format!(
@@ -342,8 +600,8 @@ pub fn preview(app: &App, width: usize) -> Page {
     let p = &app.palette;
     let empty = |text: &str| Page::of(vec![Line::from(span(text.to_string(), Style::default().fg(p.faint)))]);
     match app.view {
-        View::Projects if app.subject() == 0 => match app.selected_project() {
-            Some(project) => project_page(app, project, width),
+        View::Projects if app.subject() == 0 => match app.selected_project_at() {
+            Some(at) => project_page(app, at, width),
             None => empty("no projects yet"),
         },
         View::Projects | View::Sessions => match app.selected_session() {
@@ -403,6 +661,7 @@ pub fn preview(app: &App, width: usize) -> Page {
             out
         }
         View::Stats => Page::of(stats_page(app, width)),
+        View::Cleanup => cleanup_page(app, width),
     }
 }
 
@@ -517,7 +776,14 @@ fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut figures = vec![
         (if app.sizes.is_empty() { "…".into() } else { util::size(claude) }, "on disk"),
         (s.sessions.to_string(), "sessions"),
-        (app.projects.len().to_string(), "projects"),
+        (
+            app.projects
+                .iter()
+                .filter(|p| if app.apart { !p.stand_in } else { p.worktree.is_none() })
+                .count()
+                .to_string(),
+            "projects",
+        ),
         (util::count(s.prompts), "prompts"),
         (util::count(s.replies), "replies"),
         (util::count(s.tool_calls), "tool calls"),
@@ -627,7 +893,12 @@ fn stats_page(app: &App, width: usize) -> Vec<Line<'static>> {
         }
     }
 
-    let mut projects: Vec<_> = s.projects.iter().collect();
+    let mut together: HashMap<&str, (usize, u64)> = HashMap::new();
+    for (name, &(count, size)) in &s.projects {
+        let found = together.entry(app.repo_name(name)).or_default();
+        *found = (found.0 + count, found.1 + size);
+    }
+    let mut projects: Vec<_> = together.into_iter().collect();
     projects.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(b.0)));
     if !projects.is_empty() {
         out.heading("sessions by project", p, width);

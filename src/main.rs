@@ -1,9 +1,13 @@
 //! claudeman: everything Claude Code keeps on disk, in one terminal interface.
 
+mod cleanup;
 mod export;
 mod external;
+mod git;
+mod keep;
 mod library;
 mod paths;
+mod retention;
 mod scan;
 mod search;
 mod secrets;
@@ -13,6 +17,7 @@ mod transcript;
 mod trash;
 mod ui;
 mod util;
+mod worktree;
 
 use std::collections::HashMap;
 use std::io::{self, Stdout, Write};
@@ -37,6 +42,8 @@ const USAGE: &str = "claudeman: browse what Claude Code keeps on disk
 usage:
   claudeman [options]                     the terminal interface
   claudeman ls [options]                  list sessions
+  claudeman ls --file <part of a path>    those that changed such a file
+  claudeman ls --commit <id or words>     the one that made a commit
   claudeman export <session> [options]    write a session as HTML
                                           <session> is an id, its start, or a .jsonl path
 
@@ -66,6 +73,9 @@ struct Args {
     theme: Option<String>,
     out: Option<PathBuf>,
     export: export::Options,
+    /// What `ls` is narrowed to.
+    file: Option<String>,
+    commit: Option<String>,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -90,6 +100,8 @@ fn parse_args() -> Result<Option<Args>, String> {
                 return Ok(None);
             }
             "--dir" => args.dir = Some(value()?),
+            "--file" => args.file = Some(value()?.to_string_lossy().into_owned()),
+            "--commit" => args.commit = Some(value()?.to_string_lossy().into_owned()),
             "--theme" => args.theme = Some(value()?.to_string_lossy().into_owned()),
             "-o" | "--out" => args.out = Some(value()?),
             "--no-thinking" => args.export.thinking = false,
@@ -111,8 +123,9 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(args))
 }
 
-fn list(env: &Env) -> io::Result<()> {
-    let (projects, mut sessions) = scan::discover(env);
+fn list(env: &Env, args: &Args) -> io::Result<()> {
+    let (mut projects, mut sessions) = scan::discover(env);
+    worktree::group(&mut projects, &env.home);
     let (tx, rx) = std::sync::mpsc::channel();
     scan::summarize_all(env, &sessions, tx);
     let mut read: HashMap<PathBuf, scan::Scanned> = rx.into_iter().map(|s| (s.path.clone(), s)).collect();
@@ -122,17 +135,29 @@ fn list(env: &Env) -> io::Result<()> {
             s.summary = Some(scanned.summary);
         }
     }
+    worktree::learn(&mut projects, &sessions, &env.home);
     sessions.sort_by_key(|s| std::cmp::Reverse(s.when()));
+    sessions.retain(|s| {
+        let asked = |wanted: &Option<String>, has: fn(&scan::Summary, &str) -> bool| {
+            wanted.as_ref().is_none_or(|w| s.summary.as_ref().is_some_and(|x| has(x, w)))
+        };
+        asked(&args.file, scan::Summary::touched) && asked(&args.commit, scan::Summary::committed)
+    });
     let mut out = io::stdout().lock();
     for s in &sessions {
-        let project = projects.iter().find(|p| p.name == s.project).map(|p| p.label.clone()).unwrap_or_default();
+        let project = projects.iter().find(|p| p.name == s.project);
+        // A worktree's name is at the end of its label: keep that.
+        let project = project.map_or_else(String::new, |p| match p.worktree {
+            Some(_) => util::fit_left(&p.label, 24),
+            None => util::fit(&p.label, 24),
+        });
         let line = writeln!(
             out,
             "{}  {}  {:>6}  {:<24}  {}",
             s.id,
             util::date_time(s.when()),
             util::size(s.disk),
-            util::fit(&project, 24),
+            project,
             util::one_line(&s.title(), 80)
         );
         // Piped into head, and head has had enough.
@@ -337,7 +362,7 @@ fn main() -> ExitCode {
                 interface(env, args.theme.as_deref()).map_err(|e| e.to_string())
             }
         }
-        ["ls"] => list(&env).map_err(|e| e.to_string()),
+        ["ls"] => list(&env, &args).map_err(|e| e.to_string()),
         ["export", session] => export_command(&env, &args, session),
         _ => Err(format!("do not know what to do with “{}”; see --help", command.join(" "))),
     };

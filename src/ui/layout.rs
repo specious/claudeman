@@ -15,6 +15,7 @@ pub fn defaults(view: View) -> &'static [u16] {
         View::Memory | View::Config | View::Files => &[380, 620],
         View::History => &[500, 500],
         View::Trash => &[450, 550],
+        View::Cleanup => &[290, 350, 360],
         View::Stats => &[1000],
     }
 }

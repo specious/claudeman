@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 
-use super::{App, Click, List};
+use super::{App, Click};
 use crate::util;
 
 /// A button that is down, or the selection one left behind.
@@ -139,9 +139,9 @@ impl App {
     fn press(&mut self, at: Position) {
         self.drag = None;
         let under = self.under(at);
-        // With a popup up, the pointer only selects its text.
+        // With a popup up, the pointer only selects its text and copies from it.
         let click = match self.popup {
-            Some(_) => None,
+            Some(_) => under.iter().find(|c| matches!(c, Click::Copy(_))).copied(),
             None => under
                 .iter()
                 .find(|c| matches!(c, Click::Border(_)))
@@ -172,6 +172,11 @@ impl App {
         match click {
             None | Some(Click::Border(_)) => {}
             Some(Click::Tab(view)) => self.goto(view),
+            Some(Click::Fold(project)) => {
+                self.pane = 0;
+                self.toggle_fold(project);
+                self.drag = None;
+            }
             Some(Click::Pane(p)) => self.pane = p,
             Some(Click::Copy(_)) => {
                 // Also a click on the pane it is in.
@@ -205,9 +210,7 @@ impl App {
             list.pos = item.min(len.saturating_sub(1));
             if changed {
                 self.preview_scroll = 0;
-                if self.view == super::View::Projects && pane == 0 {
-                    self.project_sessions = List::default();
-                }
+                self.changed_group();
             }
             if double {
                 self.open_selected();

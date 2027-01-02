@@ -1,7 +1,7 @@
 //! Finding projects and sessions, and reading each session's vital figures.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader};
@@ -12,11 +12,13 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::git::{self, Logs, Run};
 use crate::paths::{Env, decode_project, encode_project};
 use crate::util::{self, mtime_ms};
+use crate::worktree::Worktree;
 
 /// Bump when the summary gains or changes a field.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 6;
 const PROMPTS_KEPT: usize = 80;
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
@@ -65,6 +67,67 @@ impl From<Reply> for Packed {
     }
 }
 
+/// A file a session changed, by its own tools or by a command it ran.
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Changed {
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+    /// The session made it.
+    pub created: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Commit {
+    pub sha: String,
+    pub subject: String,
+    pub amended: bool,
+}
+
+/// Where a session's conversation stopped.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
+pub enum Ending {
+    /// Nothing was said.
+    #[default]
+    Empty,
+    Replied,
+    /// The last words were a question, or a question waits to be answered.
+    Asked,
+    Interrupted,
+    /// A tool was called and no reply came after it.
+    CutOff,
+    /// The last prompt got no reply.
+    Unanswered,
+    Failed,
+}
+
+impl Ending {
+    pub fn label(self) -> &'static str {
+        match self {
+            Ending::Empty => "nothing was said",
+            Ending::Replied => "with a reply",
+            Ending::Asked => "on a question for you",
+            Ending::Interrupted => "interrupted",
+            Ending::CutOff => "cut off mid-task",
+            Ending::Unanswered => "on a prompt with no reply",
+            Ending::Failed => "on an error",
+        }
+    }
+
+    /// The word the filter `ended:` knows it by.
+    pub fn word(self) -> &'static str {
+        match self {
+            Ending::Empty => "empty",
+            Ending::Replied => "reply",
+            Ending::Asked => "question",
+            Ending::Interrupted => "interrupted",
+            Ending::CutOff => "cutoff",
+            Ending::Unanswered => "unanswered",
+            Ending::Failed => "error",
+        }
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Summary {
     pub custom_title: Option<String>,
@@ -86,6 +149,28 @@ pub struct Summary {
     pub active_ms: u64,
     pub subagents: u32,
     pub last_reply: Option<String>,
+    pub files: Vec<Changed>,
+    /// Files it had read that changed on disk by other means while it ran: by a
+    /// command of its own, most often, but also by an editor or another session.
+    pub noticed: Vec<String>,
+    pub commits: Vec<Commit>,
+    /// `git commit` commands whose commits no repository has now.
+    pub unfound: u32,
+    /// Those commands, until the repositories have been asked about them.
+    #[serde(skip)]
+    pub runs: Vec<Run>,
+    /// Branches it pushed.
+    pub pushed: Vec<String>,
+    /// Tokens the last reply was made from, and the most any was.
+    pub context: u64,
+    pub context_peak: u64,
+    pub compactions: u32,
+    pub ending: Ending,
+    /// Last written by the desktop app, whose sessions cleanup passes over.
+    pub desktop: bool,
+    /// The worktree it last entered part way: the directory it came from and
+    /// the worktree's.
+    pub worktree: Option<(String, String)>,
 }
 
 impl Summary {
@@ -97,6 +182,26 @@ impl Summary {
 
     pub fn n_tools(&self) -> u32 {
         self.tools.values().sum()
+    }
+
+    /// Whether it changed a file whose path holds `part`, whatever the case.
+    pub fn touched(&self, part: &str) -> bool {
+        let part = part.to_lowercase();
+        let paths = self.files.iter().map(|f| &f.path).chain(&self.noticed);
+        paths.into_iter().any(|path| path.to_lowercase().contains(&part))
+    }
+
+    /// Whether it made a commit known by the start of its id or by words of its
+    /// subject.
+    pub fn committed(&self, part: &str) -> bool {
+        let part = part.to_lowercase();
+        // What git printed is seven or so of an id's forty letters; more may be
+        // given.
+        self.commits.iter().any(|c| {
+            c.sha.starts_with(&part)
+                || (!c.sha.is_empty() && part.starts_with(&c.sha))
+                || c.subject.to_lowercase().contains(&part)
+        })
     }
 }
 
@@ -250,6 +355,10 @@ pub struct Project {
     pub memories: usize,
     /// The working directory is known and no longer there. See `mark_gone`.
     pub gone: bool,
+    /// The repository this is a worktree of. See `worktree::group`.
+    pub worktree: Option<Worktree>,
+    /// A repository nothing was run in itself, there to hold its worktrees.
+    pub stand_in: bool,
 }
 
 /// Ask which projects' directories are no longer there. Apart from `discover`
@@ -261,7 +370,7 @@ pub fn mark_gone(projects: &mut [Project]) {
 }
 
 /// A short name for a working directory.
-fn label(cwd: &str, home: &Path) -> String {
+pub fn label(cwd: &str, home: &Path) -> String {
     let path = Path::new(cwd);
     if path == home {
         return "~".into();
@@ -313,13 +422,14 @@ pub fn discover(env: &Env) -> (Vec<Project>, Vec<Session>) {
                     summary: None,
                 });
             }
-            let cwd = known
-                .get(&name)
-                .cloned()
-                .or_else(|| newest.and_then(|(_, path)| peek_cwd(&path, &name)))
-                .or_else(|| decode_project(&name).map(|p| p.display().to_string()));
+            let cwd = known.get(&name).cloned().or_else(|| {
+                let (own, first) = newest.map(|(_, path)| peek_cwd(&path, &name)).unwrap_or_default();
+                // A session moved here part way mentions another directory first.
+                own.or_else(|| decode_project(&name).map(|p| p.display().to_string())).or(first)
+            });
             let label = cwd.as_deref().map_or_else(|| name.clone(), |c| label(c, &env.home));
-            projects.push(Project { name, dir, cwd, label, alias, memories, gone: false });
+            let (gone, worktree, stand_in) = (false, None, false);
+            projects.push(Project { name, dir, cwd, label, alias, memories, gone, worktree, stand_in });
         }
     }
     sessions.sort_by_key(|s| std::cmp::Reverse(s.mtime));
@@ -340,22 +450,25 @@ fn known_cwds(env: &Env) -> HashMap<String, String> {
     map
 }
 
-fn peek_cwd(path: &Path, folder: &str) -> Option<String> {
+/// The directory a transcript names that its folder is spelled after, and the
+/// first it names at all.
+fn peek_cwd(path: &Path, folder: &str) -> (Option<String>, Option<String>) {
     #[derive(Deserialize)]
     struct Line {
         cwd: Option<String>,
     }
     let mut first = None;
-    for line in BufReader::new(fs::File::open(path).ok()?).lines().take(400) {
+    let Ok(file) = fs::File::open(path) else { return (None, None) };
+    for line in BufReader::new(file).lines().take(400) {
         let Ok(line) = line else { break };
         if let Ok(Line { cwd: Some(cwd) }) = serde_json::from_str(&line) {
             if encode_project(&cwd) == folder {
-                return Some(cwd);
+                return (Some(cwd), first);
             }
             first.get_or_insert(cwd);
         }
     }
-    first
+    (None, first)
 }
 
 // ---------------------------------------------------------------------------
@@ -393,6 +506,83 @@ struct Record<'a> {
     total_lines_removed: Option<u64>,
     #[serde(borrow)]
     attachment: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_use_result: Option<&'a RawValue>,
+    uuid: Option<String>,
+    entrypoint: Option<String>,
+    #[serde(borrow)]
+    worktree_session: Option<&'a RawValue>,
+}
+
+/// What a tool's result says was changed.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Done {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    file_path: Option<String>,
+    content: Option<serde_json::Value>,
+    structured_patch: Option<Vec<Hunk>>,
+    bash_edit_diff: Option<ShellDiff>,
+    git_operation: Option<Git>,
+    stdout: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Hunk {
+    #[serde(default)]
+    lines: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellDiff {
+    #[serde(default)]
+    files: Vec<ShellFile>,
+    #[serde(default)]
+    changed_files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellFile {
+    file_path: String,
+    #[serde(default)]
+    hunks: Vec<Hunk>,
+    #[serde(default)]
+    created: bool,
+}
+
+#[derive(Deserialize)]
+struct Git {
+    commit: Option<GitCommit>,
+    push: Option<GitPush>,
+}
+
+#[derive(Deserialize)]
+struct GitCommit {
+    sha: String,
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitPush {
+    branch: String,
+}
+
+fn added_removed(hunks: &[Hunk]) -> (u32, u32) {
+    let count = |sign| hunks.iter().flat_map(|h| &h.lines).filter(|l| l.starts_with(sign)).count() as u32;
+    (count('+'), count('-'))
+}
+
+/// What git prints for a commit: "[branch 1a2b3c4] Subject".
+fn subject(output: &str, sha: &str) -> String {
+    output
+        .lines()
+        .filter_map(|line| line.strip_prefix('[')?.split_once("] "))
+        .find(|(head, _)| head.rsplit(' ').next().is_some_and(|s| s.starts_with(sha) || sha.starts_with(s)))
+        .map(|(_, subject)| util::one_line(subject, 120))
+        .unwrap_or_default()
 }
 
 #[derive(Deserialize)]
@@ -477,6 +667,34 @@ fn hash(parts: (&str, &str)) -> u64 {
 pub struct Builder {
     summary: Summary,
     seen: HashMap<u64, usize>,
+    /// Where each changed file is in the summary.
+    changed: HashMap<String, usize>,
+    /// Results already counted: resuming writes records over again.
+    done: HashSet<String>,
+    /// `git commit` commands waiting for their result, by the call's id.
+    committing: HashMap<String, Vec<(i64, String)>>,
+}
+
+#[derive(Deserialize)]
+struct Call {
+    id: Option<String>,
+    name: Option<String>,
+    tool_use_id: Option<String>,
+    #[serde(default)]
+    is_error: bool,
+    input: Option<Input>,
+    content: Option<serde_json::Value>,
+}
+
+/// Whether a shell command that failed was run at all. One that was refused or
+/// blocked says something other than how it exited.
+fn exited(content: Option<&serde_json::Value>) -> bool {
+    content.and_then(|c| c.as_str().or_else(|| c[0]["text"].as_str())).is_some_and(|t| t.starts_with("Exit code"))
+}
+
+#[derive(Deserialize)]
+struct Input {
+    command: Option<serde_json::Value>,
 }
 
 impl Builder {
@@ -494,11 +712,103 @@ impl Builder {
                 self.summary.subagents += 1;
             }
         }
+        // What its own tools changed is listed already.
+        let changed = self.changed;
+        self.summary.noticed.retain(|path| !changed.contains_key(path));
         self.summary
+    }
+
+    fn change(&mut self, path: String, (added, removed): (u32, u32), created: bool) {
+        let next = self.summary.files.len();
+        let at = *self.changed.entry(path.clone()).or_insert(next);
+        if at == next {
+            self.summary.files.push(Changed { path, created, ..Changed::default() });
+        }
+        let file = &mut self.summary.files[at];
+        file.added += added;
+        file.removed += removed;
+    }
+
+    /// Take from a tool's result what it changed on disk and in git.
+    fn result(&mut self, raw: &RawValue, uuid: Option<String>) {
+        let text = raw.get();
+        // Most results are what a tool read, and are not worth parsing.
+        let marks = ["\"structuredPatch\"", "\"bashEditDiff\"", "\"gitOperation\""];
+        if !marks.iter().any(|mark| text.contains(mark)) || uuid.is_some_and(|id| !self.done.insert(id)) {
+            return;
+        }
+        let Ok(done) = serde_json::from_str::<Done>(text) else { return };
+        if let (Some(path), Some(hunks)) = (done.file_path, done.structured_patch) {
+            let created = done.kind.as_deref() == Some("create");
+            let mut counts = added_removed(&hunks);
+            // A new file has no patch; all of it was added.
+            if created && hunks.is_empty() {
+                counts.0 = done.content.as_ref().and_then(|c| c.as_str()).map_or(0, |c| c.lines().count() as u32);
+            }
+            self.change(path, counts, created);
+        }
+        if let Some(diff) = done.bash_edit_diff {
+            for file in diff.files {
+                let counts = added_removed(&file.hunks);
+                self.change(file.file_path, counts, file.created);
+            }
+            // Some are only named: too many, or nothing to show a diff of.
+            for path in diff.changed_files {
+                if !self.changed.contains_key(&path) {
+                    self.change(path, (0, 0), false);
+                }
+            }
+        }
+        if let Some(git) = done.git_operation {
+            if let Some(commit) = git.commit
+                && !self.summary.commits.iter().any(|c| c.sha == commit.sha)
+            {
+                let subject = subject(done.stdout.as_deref().unwrap_or_default(), &commit.sha);
+                let amended = commit.kind.as_deref() == Some("amended");
+                self.summary.commits.push(Commit { sha: commit.sha, subject, amended });
+            }
+            if let Some(push) = git.push
+                && !self.summary.pushed.contains(&push.branch)
+            {
+                self.summary.pushed.push(push.branch);
+            }
+        }
+    }
+
+    /// Note the `git commit` commands a record calls, and when each was done.
+    fn commits(&mut self, kind: &str, content: Option<&RawValue>, ts: i64, cwd: &str) {
+        let Some(raw) = content.map(RawValue::get) else { return };
+        let calls = kind == "assistant" && raw.contains("commit") && raw.contains("git");
+        let answers = kind == "user" && !self.committing.is_empty() && raw.contains("tool_use_id");
+        if !calls && !answers {
+            return;
+        }
+        for call in serde_json::from_str::<Vec<Call>>(raw).unwrap_or_default() {
+            if calls
+                && matches!(call.name.as_deref(), Some("Bash" | "PowerShell"))
+                && let (Some(id), Some(command)) = (call.id, call.input.and_then(|i| i.command))
+            {
+                let dirs = git::commit_dirs(command.as_str().unwrap_or_default(), cwd);
+                if !dirs.is_empty() {
+                    self.committing.insert(id, dirs.into_iter().map(|dir| (ts, dir)).collect());
+                }
+            } else if answers
+                && let Some(made) = call.tool_use_id.and_then(|id| self.committing.remove(&id))
+                // It may have committed before it failed, as when the push
+                // after is refused.
+                && (!call.is_error || exited(call.content.as_ref()))
+            {
+                let failed = call.is_error;
+                self.summary.runs.extend(made.into_iter().map(|(from, dir)| Run { from, to: ts, dir, failed }));
+            }
+        }
     }
 
     fn prompt(&mut self, ts: i64, text: &str) {
         if let Some(prompt) = crate::transcript::typed_prompt(text) {
+            if crate::transcript::awaits_reply(text) {
+                self.summary.ending = Ending::Unanswered;
+            }
             self.summary.n_prompts += 1;
             if self.summary.prompts.len() < PROMPTS_KEPT {
                 self.summary.prompts.push((ts, util::one_line(&prompt, 240)));
@@ -506,8 +816,18 @@ impl Builder {
         }
     }
 
-    fn take(&mut self, r: Record, sidechain: bool) {
+    fn take(&mut self, mut r: Record, sidechain: bool) {
         let ts = r.timestamp.as_deref().map(util::parse_time).unwrap_or(0);
+        // A subagent's changes are the session's changes.
+        if let Some(raw) = r.tool_use_result {
+            self.result(raw, r.uuid.take());
+        }
+        let main = !sidechain && !r.is_sidechain;
+        if main {
+            self.ended(&r);
+        }
+        let content = r.message.as_ref().and_then(|m| m.content);
+        self.commits(&r.kind, content, ts, r.cwd.as_deref().unwrap_or_default());
         let s = &mut self.summary;
         if ts > 0 && !sidechain {
             if s.started == 0 || ts < s.started {
@@ -525,31 +845,55 @@ impl Builder {
             if let Some(branch) = r.git_branch.filter(|b| !b.is_empty()) {
                 s.branch = Some(branch);
             }
+            if let Some(entrypoint) = &r.entrypoint {
+                s.desktop = entrypoint == "claude-desktop";
+            }
         }
         match &*r.kind {
             "custom-title" => s.custom_title = r.custom_title.filter(|t| !t.is_empty()),
             "ai-title" => s.ai_title = r.ai_title.filter(|t| !t.is_empty()),
             "agent-name" => s.agent_name = r.agent_name.filter(|t| !t.is_empty()),
+            // Written again as it changes, and with nothing once it is left.
+            "worktree-state" if !sidechain => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Entered {
+                    original_cwd: String,
+                    worktree_path: String,
+                }
+                let raw = r.worktree_session.map(RawValue::get);
+                if let Some(entered) = raw.and_then(|raw| serde_json::from_str::<Entered>(raw).ok()) {
+                    s.worktree = Some((entered.original_cwd, entered.worktree_path));
+                }
+            }
             "cost-state" => {
                 s.cost = r.total_cost_usd.or(s.cost);
                 s.lines_added = r.total_lines_added.unwrap_or(s.lines_added);
                 s.lines_removed = r.total_lines_removed.unwrap_or(s.lines_removed);
             }
             "system" if r.subtype.as_deref() == Some("turn_duration") => s.active_ms += r.duration_ms.unwrap_or(0),
-            "attachment" if !sidechain => {
+            "system" if r.subtype.as_deref() == Some("compact_boundary") && main => s.compactions += 1,
+            "attachment" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
-                struct Queued {
+                struct Attached {
                     #[serde(rename = "type")]
                     kind: String,
                     command_mode: Option<String>,
                     prompt: Option<serde_json::Value>,
+                    filename: Option<String>,
                 }
-                if let Some(raw) = r.attachment
-                    && let Ok(q) = serde_json::from_str::<Queued>(raw.get())
-                    && q.kind == "queued_command"
-                    && q.command_mode.as_deref() == Some("prompt")
-                    && let Some(prompt) = q.prompt
+                let Some(Ok(a)) = r.attachment.map(|raw| serde_json::from_str::<Attached>(raw.get())) else { return };
+                if a.kind == "edited_text_file"
+                    && let Some(path) = a.filename
+                {
+                    if !s.noticed.contains(&path) {
+                        s.noticed.push(path);
+                    }
+                } else if !sidechain
+                    && a.kind == "queued_command"
+                    && a.command_mode.as_deref() == Some("prompt")
+                    && let Some(prompt) = a.prompt
                 {
                     let text = crate::transcript::content_text(&prompt);
                     self.prompt(ts, &text);
@@ -576,7 +920,7 @@ impl Builder {
                         }
                         "text" if !sidechain => {
                             if let Some(text) = block.text.filter(|t| !t.trim().is_empty()) {
-                                s.last_reply = Some(text.chars().take(600).collect());
+                                s.last_reply = Some(text);
                             }
                         }
                         _ => {}
@@ -597,6 +941,10 @@ impl Builder {
                     cache_read: u.cache_read_input_tokens,
                     cache_write: u.cache_creation_input_tokens,
                 };
+                if main {
+                    s.context = usage.input + usage.cache_read + usage.cache_write;
+                    s.context_peak = s.context_peak.max(s.context);
+                }
                 let id = message.id.unwrap_or_default();
                 let key = hash((&id, r.request_id.as_deref().unwrap_or("")));
                 // Each block of a reply repeats the usage, which grows as it streams.
@@ -614,6 +962,56 @@ impl Builder {
             _ => {}
         }
     }
+}
+
+impl Builder {
+    /// Follow where the conversation has got to.
+    fn ended(&mut self, r: &Record) {
+        let content = r.message.as_ref().and_then(|m| m.content);
+        let ending = &mut self.summary.ending;
+        match &*r.kind {
+            "assistant" if r.is_api_error_message => *ending = Ending::Failed,
+            "assistant" if r.message.as_ref().is_some_and(|m| m.model.as_deref() != Some("<synthetic>")) => {
+                for block in blocks(content) {
+                    match block.kind.as_str() {
+                        "text" => {
+                            let text = block.text.unwrap_or_default();
+                            if !text.trim().is_empty() {
+                                *ending = if asks(&text) { Ending::Asked } else { Ending::Replied };
+                            }
+                        }
+                        "tool_use" => {
+                            let asking = matches!(block.name.as_deref(), Some("AskUserQuestion" | "ExitPlanMode"));
+                            *ending = if asking { Ending::Asked } else { Ending::CutOff };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "user" if !r.is_meta && !r.is_compact_summary => {
+                let Some(raw) = content.map(RawValue::get) else { return };
+                let interrupted = raw.contains("[Request interrupted")
+                    && blocks(content).iter().any(|b| {
+                        b.kind == "text" && b.text.as_ref().is_some_and(|t| t.starts_with("[Request interrupted"))
+                    });
+                if interrupted {
+                    *ending = Ending::Interrupted;
+                } else if raw.starts_with('[') && raw.contains("\"tool_result\"") {
+                    // A result, a question's answer included, wants a reply.
+                    if *ending != Ending::Interrupted {
+                        *ending = Ending::CutOff;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a reply ends on a question.
+fn asks(reply: &str) -> bool {
+    let last = reply.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
+    last.trim_end_matches(['*', '_', ')', '"', '\'', '`', ' ']).ends_with('?')
 }
 
 /// Every transcript of a subagent filed beside a session.
@@ -639,10 +1037,13 @@ pub fn subagent_files(sidecar: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub fn summarize(path: &Path) -> Summary {
+pub fn summarize(path: &Path, logs: &Logs) -> Summary {
     let mut builder = Builder::default();
     let _ = each_line(path, |_, line| builder.line(line, false));
-    builder.finish(path)
+    let mut summary = builder.finish(path);
+    let runs = std::mem::take(&mut summary.runs);
+    summary.unfound = git::resolve(&runs, &mut summary.commits, logs);
+    summary
 }
 
 // ---------------------------------------------------------------------------
@@ -673,7 +1074,7 @@ pub struct Scanned {
 type Stamp = (u64, i64, u64, i64);
 
 /// Disk use, total length and newest change of a tree.
-fn tree(path: &Path) -> (u64, u64, i64) {
+pub fn tree(path: &Path) -> (u64, u64, i64) {
     let Ok(meta) = fs::symlink_metadata(path) else { return (0, 0, 0) };
     let mut found = (util::allocated(&meta), if meta.is_dir() { 0 } else { meta.len() }, mtime_ms(&meta));
     if meta.is_dir() {
@@ -696,6 +1097,7 @@ pub fn summarize_all(env: &Env, sessions: &[Session], out: Sender<Scanned>) {
         .unwrap_or_default();
     let mut filed = Filed::default();
     let others: Vec<Vec<PathBuf>> = sessions.iter().map(|s| filed.others(s)).collect();
+    let logs = Logs::default();
     let fresh: Vec<(PathBuf, CacheEntry, bool)> = sessions
         .par_iter()
         .zip(others)
@@ -705,7 +1107,7 @@ pub fn summarize_all(env: &Env, sessions: &[Session], out: Sender<Scanned>) {
             let known = cache.entries.get(&session.path);
             let summary = match known {
                 Some(e) if e.stamp == stamp => e.summary.clone(),
-                _ => summarize(&session.path),
+                _ => summarize(&session.path, &logs),
             };
             // `disk` starts as that of the transcript alone.
             let disk = session.disk + beside.0 + others.iter().map(|p| util::disk_usage(p)).sum::<u64>();

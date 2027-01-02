@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::keep;
 use crate::paths::Env;
 use crate::scan::{Filed, Session};
 use crate::util;
@@ -244,31 +245,36 @@ pub fn delete(env: &Env, plan: &Plan, permanent: bool, drop_history: bool) -> io
         util::write_private(&dir.join("manifest.json"), &serde_json::to_vec_pretty(manifest)?)
     };
 
-    for (i, (path, size)) in plan.items.iter().enumerate() {
-        if fs::symlink_metadata(path).is_err() {
-            continue;
-        }
+    let there: Vec<Moved> = plan
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, (path, _))| fs::symlink_metadata(path).is_ok())
+        .map(|(i, (path, size))| Moved { original: path.clone(), stored: format!("{i}"), size: *size })
+        .collect();
+    // Record first, so an interrupted move can still be undone: what was not
+    // yet moved is not found in the trash, and is passed over.
+    if !permanent {
+        manifest.items = there.clone();
+        save(&manifest)?;
+    }
+    for item in &there {
         let done = if permanent {
-            remove(path)
+            remove(&item.original)
         } else {
-            let stored = format!("{i}");
-            // Record first, so an interrupted move can still be undone.
-            manifest.items.push(Moved { original: path.clone(), stored: stored.clone(), size: *size });
-            save(&manifest)?;
-            match move_path(path, &dir.join("files").join(&stored)) {
+            match move_path(&item.original, &dir.join("files").join(&item.stored)) {
                 Ok(None) => Ok(()),
                 // The copy in the trash is whole, and may be all that is.
                 Ok(Some(e)) => Err(e),
                 Err(e) => {
-                    manifest.items.pop();
-                    save(&manifest)?;
+                    manifest.items.retain(|m| m.stored != item.stored);
                     Err(e)
                 }
             }
         };
         match done {
             Ok(()) => outcome.removed += 1,
-            Err(e) => outcome.errors.push(format!("{}: {e}", path.display())),
+            Err(e) => outcome.errors.push(format!("{}: {e}", item.original.display())),
         }
     }
 
@@ -278,6 +284,16 @@ pub fn delete(env: &Env, plan: &Plan, permanent: bool, drop_history: bool) -> io
                 Ok(lines) if !lines.is_empty() => manifest.history.push((file, lines)),
                 Ok(_) => {}
                 Err(e) => outcome.errors.push(format!("{}: {e}", file.display())),
+            }
+        }
+    }
+    // A kept copy goes only once all of the original has: with it to the
+    // trash, or for good.
+    if outcome.errors.is_empty() {
+        for (_, id) in &plan.sessions {
+            let done = if permanent { keep::release(env, id) } else { keep::stash(env, id, &dir) };
+            if let Err(e) = done {
+                outcome.errors.push(format!("kept copy of {id}: {e}"));
             }
         }
     }
@@ -326,7 +342,7 @@ fn merge_history(text: &str, lines: &[String]) -> String {
 }
 
 /// Put everything back. Nothing that exists again is overwritten.
-pub fn restore(entry: &Entry) -> io::Result<Outcome> {
+pub fn restore(env: &Env, entry: &Entry) -> io::Result<Outcome> {
     let mut outcome = Outcome { removed: 0, errors: vec![] };
     let mut left = Vec::new();
     for item in &entry.manifest.items {
@@ -355,7 +371,11 @@ pub fn restore(entry: &Entry) -> io::Result<Outcome> {
         let text = fs::read_to_string(file).unwrap_or_default();
         util::write_private(file, merge_history(&text, lines).as_bytes())?;
     }
-    if left.is_empty() {
+    let copies = keep::unstash(env, &entry.dir, left.is_empty());
+    if let Err(e) = &copies {
+        outcome.errors.push(format!("kept copy: {e}"));
+    }
+    if left.is_empty() && copies.is_ok() {
         fs::remove_dir_all(&entry.dir)?;
     } else {
         let manifest = Manifest { items: left, history: vec![], ..entry.manifest.clone() };
@@ -412,7 +432,7 @@ mod tests {
 
         let entries = list(&env);
         assert_eq!(entries.len(), 1);
-        assert!(restore(&entries[0]).unwrap().errors.is_empty());
+        assert!(restore(&env, &entries[0]).unwrap().errors.is_empty());
         assert!(project.join("abc.jsonl").exists());
         assert!(project.join("abc/subagents/agent-1.jsonl").exists());
         assert!(claude.join("file-history/abc/x@v1").exists());

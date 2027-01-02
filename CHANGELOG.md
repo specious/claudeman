@@ -5,6 +5,24 @@ its release on GitHub.
 
 ## Unreleased
 
+### Added
+
+- Git worktrees are listed under their repository, whose row stands for the sessions of all of them, including worktrees since removed. `za`, `zM` and `zR` fold them; `:worktrees apart` lists each folder on its own. A session of a removed worktree is resumed in the repository.
+- `:help` (or `:h`) opens the help, at a topic if given one such as `:help cleanup`. It lists the commands, and on a wide terminal is in two columns.
+- `:about` and `:version`.
+- A cleanup view (`9`) for managing by hand what Claude Code would delete by itself: sessions that are empty, brief, old, large, or of a folder or worktree that is gone, leftovers of deleted sessions, and caches and logs. It says what each is and how much room it takes, and deletes to the trash.
+- Claude Code deletes sessions after 30 days unless told otherwise. claudeman shows the period in force and the days a session has left, and `A` in the cleanup view turns that cleanup off.
+- `K` keeps a session: it survives being deleted by Claude Code and can be put back.
+- A session's preview says how it ended, how large its context grew, what it committed and pushed, and which files it changed. Commits are found by asking the repositories with `git log`.
+- `/file:`, `/commit:` and `/ended:` find sessions by what they did, as do `claudeman ls --file` and `--commit`.
+- `:reply above` puts a session's last reply above its list of prompts; `:reply below` puts it back.
+
+### Fixed
+
+- The preview of a session cut its last reply off at 600 characters, without saying so. It shows the whole reply.
+- A worktree was named by the last two parts of its path, such as `worktrees/fix-lock`, which left out the repository. One that a session had moved into part way could appear under the repository's own name, as if it were listed twice.
+- `CLAUDE.md`, rules and settings that a worktree has only by being checked out are no longer listed again for each worktree.
+
 ## 0.2.0 - 2026-12-27
 
 ### Added

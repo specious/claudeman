@@ -246,6 +246,12 @@ pub fn typed_prompt(text: &str) -> Option<String> {
     }
 }
 
+/// Whether a user record is a prompt Claude should answer: typed words, not a
+/// command that Claude Code carries out by itself.
+pub fn awaits_reply(text: &str) -> bool {
+    matches!(classify(text), Said::Typed(_))
+}
+
 // ---------------------------------------------------------------------------
 // Which records are part of the conversation
 // ---------------------------------------------------------------------------

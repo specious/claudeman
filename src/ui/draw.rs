@@ -1,6 +1,7 @@
 //! Putting the state on screen.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -9,11 +10,17 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 
+use super::clean;
 use super::mouse::{self, Drag};
 use super::text::{row, span, spans_width};
-use super::{App, Click, Confirm, EXPORT_FIELDS, ExportForm, List, Mode, Popup, VIEWS, View, layout, pages};
+use super::{
+    App, Click, Confirm, EXPORT_FIELDS, ExportForm, List, Mode, Popup, VIEWS, View, about, help, layout, pages,
+};
+use crate::retention;
+use crate::scan::Ending;
 use crate::theme;
 use crate::util;
+use crate::worktree;
 
 pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
@@ -64,7 +71,7 @@ fn past_mark(inner: Rect) -> Rect {
 }
 
 /// Note that a click in `area` copies `value`.
-fn copies(app: &mut App, area: Rect, value: String) {
+pub(super) fn copies(app: &mut App, area: Rect, value: String) {
     app.hits.push((area, Click::Copy(app.copyables.len())));
     app.copyables.push(value);
 }
@@ -154,6 +161,9 @@ fn scrollbar(app: &App, buf: &mut Buffer, inner: Rect, top: usize, total: usize)
     }
 }
 
+/// A session this few days from being deleted says so in the lists.
+pub const SOON: i64 = 7;
+
 /// The width of the projects list from which it shows both of its columns.
 const BOTH_COLUMNS: usize = 30;
 
@@ -224,24 +234,45 @@ fn list(
     scrollbar(app, buf, inner, state.top, rows.len());
 }
 
-fn session_line(app: &App, index: usize, width: usize, with_project: bool) -> Line<'static> {
+/// A session in a list, with its project after the title in a list of them all,
+/// or the worktree it is from in a column of a repository's.
+fn session_line(
+    app: &App,
+    index: usize,
+    width: usize,
+    project: Option<String>,
+    worktree: Option<&str>,
+) -> Line<'static> {
     let p = app.palette;
     let s = &app.sessions[index];
     let marked = app.marked.contains(&s.path);
     let dot = match app.live.get(&s.id) {
         Some(l) if l.status == "busy" => span("● ", Style::default().fg(p.added)),
         Some(_) => span("○ ", Style::default().fg(p.added)),
-        None => Span::raw("  "),
+        None if app.is_kept(&s.id) => span("◆ ", Style::default().fg(p.accent)),
+        // How one that is not running was left, when it was not with an answer.
+        None => match s.summary.as_ref().map(|x| x.ending) {
+            Some(Ending::Asked) => span("? ", Style::default().fg(p.accent3)),
+            Some(Ending::Interrupted | Ending::CutOff | Ending::Unanswered | Ending::Failed) => {
+                span("! ", Style::default().fg(p.removed))
+            }
+            _ => Span::raw("  "),
+        },
     };
     let mut left = vec![
         Span::raw(" "),
         if marked { span("✓ ", Style::default().fg(p.accent3)) } else { dot },
         span(util::sanitize(&s.title()), Style::default().fg(if marked { p.accent3 } else { p.fg })),
     ];
-    if with_project {
-        left.push(span(format!("  {}", app.project_label(&s.project)), Style::default().fg(p.faint)));
+    if let Some(project) = project {
+        left.push(span(format!("  {project}"), Style::default().fg(p.faint)));
     }
     let mut right = Vec::new();
+    if let Some(name) = worktree {
+        // At the right, where a long title cannot push it out of sight.
+        let name = util::fit(&util::sanitize(name), (width / 4).max(10));
+        right.push(span(format!("⎇ {name}  "), Style::default().fg(p.faint)));
+    }
     if let Some(x) = &s.summary {
         if width > 90 {
             right.push(span(format!("{:>6} ", util::count(x.usage().output)), Style::default().fg(p.faint)));
@@ -251,9 +282,66 @@ fn session_line(app: &App, index: usize, width: usize, with_project: bool) -> Li
             right.push(span(format!("{cost:>8} "), Style::default().fg(p.accent3)));
         }
     }
+    if let Some(days) = app.days_left(s).filter(|&days| days <= SOON && width > 50) {
+        right.push(span(format!("{days}d left "), Style::default().fg(p.removed)));
+    }
     right.push(span(format!("{:>5} ", util::size(s.disk)), Style::default().fg(p.accent2)));
     right.push(span(format!("{:>4}", util::age(s.when())), Style::default().fg(p.dim)));
     row(left, right, width)
+}
+
+/// The repository a project's row folds, if it has worktrees listed under it.
+fn fold_at(app: &App, at: usize) -> Option<usize> {
+    let repo = app.repo_of.get(at).copied().flatten().unwrap_or(at);
+    (!app.worktrees_of(repo).is_empty()).then_some(repo)
+}
+
+/// What follows a repository's name: whether its worktrees show, and when they
+/// do not, how many there are.
+fn fold_mark(app: &App, at: usize) -> Option<String> {
+    (fold_at(app, at) == Some(at))
+        .then(|| if app.is_folded(at) { format!(" ▸ {}", app.worktrees_of(at).len()) } else { " ▾".to_string() })
+}
+
+/// Whether a project's row has only a number of sessions at its end. Claude
+/// keeps memory with the repository, so a worktree under it has none to count.
+fn one_number(app: &App, at: usize, width: usize) -> bool {
+    let project = &app.projects[at];
+    width < BOTH_COLUMNS || (project.worktree.is_some() && !app.apart && project.memories == 0)
+}
+
+/// A project's name as its row has it, cut to leave the fold mark and the
+/// numbers their room.
+fn project_name(app: &App, at: usize, width: usize) -> String {
+    let project = &app.projects[at];
+    let numbers = if one_number(app, at, width) { 3 } else { 12 };
+    // The space and the dot before the name, and the space after it.
+    let room = width.saturating_sub(numbers + 4 + fold_mark(app, at).map_or(0, |m| util::width(&m)));
+    match &project.worktree {
+        // Under its repository, which says the rest.
+        Some(w) if !app.apart => util::fit(&util::sanitize(&w.name), room.saturating_sub(3)),
+        // The worktree's own name is at the end.
+        Some(_) => util::fit_left(&project.label, room),
+        None => util::fit(&project.label, room),
+    }
+}
+
+/// Make the fold marks of the rows just drawn clickable.
+fn fold_clicks(app: &mut App, from: usize, rows: &[Row], inner: Rect) {
+    let width = inner.width as usize;
+    let items: Vec<usize> = rows.iter().filter_map(|r| if let Row::Item(i) = r { Some(*i) } else { None }).collect();
+    let marks: Vec<(Rect, Click)> = app.hits[from..]
+        .iter()
+        .filter_map(|&(area, click)| {
+            let Click::Row(_, item) = click else { return None };
+            let at = *items.get(item)?;
+            let wide = util::width(&fold_mark(app, at)?) as u16;
+            // Past the space and the dot before the name.
+            let x = area.x + 3 + util::width(&project_name(app, at, width)) as u16;
+            (x + wide <= inner.right()).then_some((Rect { x, width: wide, ..area }, Click::Fold(at)))
+        })
+        .collect();
+    app.hits.extend(marks);
 }
 
 fn draw_view(app: &mut App, buf: &mut Buffer, body: Rect) {
@@ -302,25 +390,37 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
         View::Projects if index == 0 => {
             // How many sessions each has and whether one is running, counted in
             // one pass for all.
-            let mut mine: HashMap<String, (usize, bool)> = HashMap::new();
+            let mut mine: HashMap<&Path, (usize, bool)> = HashMap::new();
             for s in &app.sessions {
-                let found = mine.entry(s.project.clone()).or_default();
+                let found = mine.entry(s.path.parent().unwrap_or(&s.path)).or_default();
                 found.0 += 1;
                 found.1 |= app.live.contains_key(&s.id);
             }
+            // A repository's row stands for its worktrees too.
+            let totals: Vec<(usize, bool)> = (0..app.projects.len())
+                .map(|at| {
+                    app.members(at)
+                        .filter_map(|i| mine.get(app.projects[i].dir.as_path()))
+                        .fold((0, false), |sum, own| (sum.0 + own.0, sum.1 || own.1))
+                })
+                .collect();
             let rows = items(app.project_rows());
             let line = move |app: &App, i: usize| {
                 let project = &app.projects[i];
-                let (count, live) = mine.get(&project.name).copied().unwrap_or_default();
+                let (count, live) = totals[i];
                 let color = if project.gone { p.faint } else { p.fg };
-                let left = vec![
-                    Span::raw(" "),
-                    if live { span("● ", Style::default().fg(p.added)) } else { Span::raw("  ") },
-                    span(project.label.clone(), Style::default().fg(color)),
-                ];
+                let dot = if live { span("● ", Style::default().fg(p.added)) } else { Span::raw("  ") };
+                let mut left = vec![Span::raw(" "), dot];
+                if project.worktree.is_some() && !app.apart {
+                    left.push(span(" ⎇ ", Style::default().fg(p.faint)));
+                }
+                left.push(span(project_name(app, i, width), Style::default().fg(color)));
+                if let Some(mark) = fold_mark(app, i) {
+                    left.push(span(mark, Style::default().fg(p.faint)));
+                }
                 // Each number ends where its column's name above the list does.
                 let mut right = Vec::new();
-                if width >= BOTH_COLUMNS {
+                if !one_number(app, i, width) {
                     let memories = if project.memories > 0 { project.memories.to_string() } else { String::new() };
                     right.push(span(format!("{memories:>3}"), Style::default().fg(p.faint)));
                     right.push(span(format!("{count:>9}"), Style::default().fg(p.accent2)));
@@ -333,7 +433,10 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
         }
         View::Projects | View::Sessions => {
             let indices = app.session_rows();
-            let order = if view == View::Sessions && !filter.is_empty() {
+            // What a question finds is in the usual order; what a name
+            // matches, best first.
+            let ranked = !filter.is_empty() && clean::question(&filter).is_none();
+            let order = if view == View::Sessions && ranked {
                 "match".to_string()
             } else {
                 format!("{}{}", app.sort.label(), if app.reverse { " ↑" } else { "" })
@@ -343,8 +446,17 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
                 title.push_str(&format!(" · {} marked", app.marked.len()));
             }
             let title = if view == View::Sessions { filtered(title) } else { title };
-            let with_project = view == View::Sessions;
-            let line = move |app: &App, i| session_line(app, i, width, with_project);
+            let selected = (view == View::Projects).then(|| app.selected_project_at()).flatten();
+            let line = move |app: &App, i: usize| {
+                let session = &app.sessions[i];
+                let project = (view == View::Sessions).then(|| app.project_label(&session.project));
+                // Among a repository's sessions, the worktree each is from.
+                let worktree = selected.and_then(|at| {
+                    let own = app.project_in(session.path.parent()?)?;
+                    (own.dir != app.projects[at].dir).then_some(own.worktree.as_ref()?.name.as_str())
+                });
+                session_line(app, i, width, project, worktree)
+            };
             (title, items(indices), Box::new(line))
         }
         View::Memory | View::Config => {
@@ -455,7 +567,9 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
             let rows = items(app.history_rows());
             let line = move |app: &App, i: usize| {
                 let h = &app.history[i];
-                let project = h.project.rsplit(['/', '\\']).next().unwrap_or("");
+                // A worktree's prompts are shown as its repository's.
+                let path = worktree::by_layout(&h.project).map_or(h.project.as_str(), |(repo, _)| repo);
+                let project = path.rsplit(['/', '\\']).next().unwrap_or("");
                 let left = vec![
                     Span::raw(" "),
                     span(format!("{:>4}  ", util::age(h.ts)), Style::default().fg(p.faint)),
@@ -479,6 +593,75 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
             };
             (filtered(format!("trash · {}", rows.len())), rows, Box::new(line))
         }
+        View::Cleanup if index == 0 => {
+            let claude = match app.retention.days {
+                None => " Claude's cleanup: paused".to_string(),
+                Some(_) if app.retention.off() => " Claude's cleanup: off".to_string(),
+                Some(days) => format!(" Claude deletes after {days} days"),
+            };
+            let color = if app.retention.off() { p.faint } else { p.removed };
+            let mut rows =
+                vec![Row::Heading(Line::from(span(claude, Style::default().fg(color)))), Row::Heading(Line::default())];
+            let mut group = "";
+            for (i, category) in app.cleanup.iter().enumerate() {
+                if category.group() != group {
+                    if !group.is_empty() {
+                        rows.push(Row::Heading(Line::default()));
+                    }
+                    group = category.group();
+                    rows.push(Row::Heading(Line::from(span(
+                        format!(" {group}"),
+                        Style::default().fg(p.accent2).add_modifier(Modifier::BOLD),
+                    ))));
+                }
+                rows.push(Row::Item(i));
+            }
+            let line = move |app: &App, i: usize| {
+                let category = &app.cleanup[i];
+                let left = vec![Span::raw("   "), span(category.name.clone(), Style::default().fg(p.fg))];
+                let right = vec![
+                    span(format!("{:>4} ", category.items.len()), Style::default().fg(p.dim)),
+                    span(format!("{:>5}", util::size(category.size())), Style::default().fg(p.accent2)),
+                ];
+                row(left, right, width)
+            };
+            ("cleanup".to_string(), rows, Box::new(line))
+        }
+        View::Cleanup => {
+            let rows = items(app.candidate_rows());
+            let category = app.selected_category();
+            let of_sessions = category.is_some_and(|c| c.of_sessions());
+            let mut title = category.map_or_else(|| "nothing".into(), |c| format!("{} · {}", c.name, rows.len()));
+            if !app.marked.is_empty() {
+                title.push_str(&format!(" · {} marked", app.marked.len()));
+            }
+            let line = move |app: &App, i: usize| {
+                let Some(item) = app.selected_category().and_then(|c| c.items.get(i)) else {
+                    return Line::default();
+                };
+                let marked = app.marked.contains(&item.path);
+                let color = if marked { p.accent3 } else { p.fg };
+                let mark = if marked { span("✓ ", Style::default().fg(p.accent3)) } else { Span::raw("  ") };
+                let mut left = vec![Span::raw(" "), mark];
+                if of_sessions {
+                    left.push(span(util::sanitize(&item.name), Style::default().fg(color)));
+                    if let Some(s) = app.sessions.iter().find(|s| s.path == item.path) {
+                        let project = app.project_label(&s.project);
+                        left.push(span(format!("  {project}"), Style::default().fg(p.faint)));
+                    }
+                } else {
+                    // The end of a path says what it is.
+                    let name = util::fit_left(&util::sanitize(&item.name), width.saturating_sub(15));
+                    left.push(span(name, Style::default().fg(color)));
+                }
+                let right = vec![
+                    span(format!("{:>5} ", util::size(item.size)), Style::default().fg(p.accent2)),
+                    span(format!("{:>4}", util::age(item.mtime)), Style::default().fg(p.dim)),
+                ];
+                row(left, right, width)
+            };
+            (filtered(title), rows, Box::new(line))
+        }
         View::Stats => return,
     };
 
@@ -495,17 +678,16 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
         inner = Rect { y: inner.y + 1, height: inner.height - 1, ..inner };
     }
     let empty = !rows.iter().any(|r| matches!(r, Row::Item(_)));
-    let second = view == View::Projects && index == 1;
-    let mut state = if second { app.project_sessions } else { app.lists[view as usize] };
+    let mut state = *app.list_of(view, index);
+    let before = app.hits.len();
     list(app, buf, inner, &rows, line, &mut state, focused, index);
+    if view == View::Projects && index == 0 {
+        fold_clicks(app, before, &rows, inner);
+    }
     if focused {
         app.page = inner.height as usize;
     }
-    if second {
-        app.project_sessions = state;
-    } else {
-        app.lists[view as usize] = state;
-    }
+    *app.list_of(view, index) = state;
     if empty {
         let note = if !filter.is_empty() {
             "nothing matches"
@@ -514,7 +696,9 @@ fn draw_list(app: &mut App, buf: &mut Buffer, area: Rect, index: usize, focused:
         } else {
             "nothing here"
         };
-        buf.set_string(inner.x + 1, inner.y, note, Style::default().fg(p.faint));
+        // Below the line about Claude Code, which is there whatever else is.
+        let below = u16::from(view == View::Cleanup && index == 0) * 2;
+        buf.set_string(inner.x + 1, inner.y + below, note, Style::default().fg(p.faint));
     }
 }
 
@@ -753,7 +937,21 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
     }
     let mut hints: Vec<(&str, &str)> = match app.view {
         View::Projects | View::Sessions => {
-            vec![("↵", "open"), ("x", "export"), ("d", "delete"), ("space", "mark"), ("c", "resume"), ("s", "sort")]
+            let mut hints = vec![
+                ("↵", "open"),
+                ("x", "export"),
+                ("d", "delete"),
+                ("space", "mark"),
+                ("c", "resume"),
+                ("s", "sort"),
+            ];
+            if !app.retention.off() {
+                hints.push(("K", "keep"));
+            }
+            if app.folds() && app.selected_project_at().is_some_and(|at| fold_at(app, at).is_some()) {
+                hints.push(("za", "fold"));
+            }
+            hints
         }
         View::Memory | View::Config => {
             vec![("e", "edit"), ("↵", "read"), ("d", "delete"), ("y", "path"), ("Y", "copy text"), ("w", "write")]
@@ -764,6 +962,13 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
         View::History => vec![("↵", "open session"), ("y", "copy prompt"), ("Y", "copy reply"), ("w", "write")],
         View::Stats => vec![("j/k", "scroll"), ("R", "reload")],
         View::Trash => vec![("u", "restore"), ("d", "delete forever"), ("X", "empty")],
+        View::Cleanup => {
+            let mut hints = vec![("↵", "look"), ("d", "delete"), ("space", "mark"), ("K", "keep"), ("a", "age")];
+            if !app.retention.off() {
+                hints.push(("A", "stop Claude's cleanup"));
+            }
+            hints
+        }
     };
     if app.view != View::Stats {
         hints.push(("/", "filter"));
@@ -842,79 +1047,15 @@ fn draw_footer(app: &mut App, frame: &mut Frame, area: Rect) {
 // Popups
 // ---------------------------------------------------------------------------
 
-const HELP: &[(&str, &[(&str, &str)])] = &[
-    (
-        "moving",
-        &[
-            ("j k ↓ ↑", "up and down"),
-            ("h l ← →", "out and in: panes, folders"),
-            ("gg G", "top, bottom"),
-            ("^d ^u ^f ^b", "half page, page"),
-            ("1–8 tab", "switch view"),
-            ("↵", "open"),
-            ("q esc", "back, quit"),
-        ],
-    ),
-    (
-        "finding",
-        &[
-            ("/", "filter (files: anywhere), find in session"),
-            ("n N", "next, previous match"),
-            ("S", "search every session and memory (regex)"),
-            ("s r", "sort, reverse"),
-        ],
-    ),
-    (
-        "doing",
-        &[
-            ("e", "edit in $EDITOR (transcripts read-only)"),
-            ("x", "export a session to HTML"),
-            ("d", "delete, after asking"),
-            ("u", "undo a delete"),
-            ("space", "mark sessions"),
-            ("c", "resume in claude"),
-            ("y", "copy path, block or prompt"),
-            ("Y", "copy text, reply or resume command"),
-            ("w", "write a file, block or prompt elsewhere"),
-            ("o O", "reveal in file manager, open"),
-            ("M", "show secrets"),
-            ("R", "reload"),
-        ],
-    ),
-    (
-        "in a session",
-        &[
-            ("{ }", "previous, next prompt"),
-            ("J K", "next, previous block"),
-            ("↵ za", "open or fold a block"),
-            ("a zR zM", "open or fold everything"),
-            ("T", "show or hide thinking"),
-            ("l", "into a subagent"),
-            ("F", "follow a running session"),
-        ],
-    ),
-    (
-        "looks",
-        &[
-            ("t", "choose a theme"),
-            ("[ ]", "previous, next theme"),
-            ("< > =", "narrow, widen, reset the pane"),
-            (":", "commands: theme, grep, mouse off, q"),
-        ],
-    ),
-    (
-        "mouse",
-        &[
-            ("click", "select; twice to open or fold"),
-            ("underlined", "click to copy"),
-            ("drag", "select text and copy it"),
-            ("border", "drag to resize; twice to reset"),
-            ("wheel", "scroll, leaving the selection"),
-        ],
-    ),
-];
-
-fn popup_box(app: &App, buf: &mut Buffer, body: Rect, width: u16, height: u16, title: &str, color: Color) -> Rect {
+pub(super) fn popup_box(
+    app: &App,
+    buf: &mut Buffer,
+    body: Rect,
+    width: u16,
+    height: u16,
+    title: &str,
+    color: Color,
+) -> Rect {
     use ratatui::widgets::Widget;
     let p = app.palette;
     let width = width.min(body.width);
@@ -940,32 +1081,24 @@ fn put(buf: &mut Buffer, inner: Rect, lines: &[Line]) {
 fn draw_popup(app: &mut App, frame: &mut Frame, body: Rect) {
     let p = app.palette;
     let Some(popup) = app.popup.take() else { return };
-    // Only the popup's own text can be selected while it is up.
+    // Only the popup's own text can be selected and copied while it is up.
     app.areas.clear();
+    app.hits.clear();
+    app.copyables.clear();
     let key = |k: &str| span(k.to_string(), Style::default().fg(p.accent).add_modifier(Modifier::BOLD));
     let dim = |t: String| span(t, Style::default().fg(p.dim));
     let popup = match popup {
-        Popup::Help(scroll) => {
-            let mut lines = Vec::new();
-            for (section, rows) in HELP {
-                lines.push(Line::from(span(
-                    section.to_uppercase(),
-                    Style::default().fg(p.accent2).add_modifier(Modifier::BOLD),
-                )));
-                lines.push(Line::default());
-                for (keys, what) in *rows {
-                    lines.push(Line::from(vec![key(&format!("  {keys:<13}")), dim(what.to_string())]));
-                }
-                lines.push(Line::default());
-            }
-            let footer = format!("claudeman {}", env!("CARGO_PKG_VERSION"));
-            lines.push(Line::from(span(footer, Style::default().fg(p.faint))));
-            let inner =
-                popup_box(app, frame.buffer_mut(), body, 60, lines.len() as u16 + 2, "keys · j/k scroll", p.accent);
-            let scroll = scroll.min(lines.len().saturating_sub(inner.height as usize));
-            put(frame.buffer_mut(), inner, &lines[scroll..]);
-            app.areas.push(inner);
-            Popup::Help(scroll)
+        Popup::Help { scroll, topic } => {
+            let scroll = help::draw(app, frame.buffer_mut(), body, scroll, topic);
+            Popup::Help { scroll, topic: None }
+        }
+        Popup::About => {
+            about::draw(app, frame.buffer_mut(), body);
+            Popup::About
+        }
+        Popup::Weather => {
+            about::weather(app, frame.buffer_mut(), body);
+            Popup::Weather
         }
         Popup::Themes { before, mut list } => {
             let all = theme::all();
@@ -1061,6 +1194,9 @@ fn draw_confirm(app: &App, frame: &mut Frame, body: Rect, confirm: &Confirm) {
             }
             let files = util::plural(plan.items.len() as u64, "item", "items");
             lines.push(Line::from(dim(format!("{files} on disk, {} in all", util::size(plan.size())))));
+            if plan.sessions.iter().any(|(_, id)| app.is_kept(id)) {
+                lines.push(Line::from(dim("claudeman's kept copy goes too: u brings it back, P does not.".into())));
+            }
             lines.push(Line::default());
             if *count > 0 {
                 let mark = if *history { "[x]" } else { "[ ]" };
@@ -1089,6 +1225,31 @@ fn draw_confirm(app: &App, frame: &mut Frame, body: Rect, confirm: &Confirm) {
                 Line::from(dim(format!("{}. This cannot be undone.", util::size(entry.size())))),
                 Line::default(),
                 Line::from(vec![key("y"), dim(" delete   ".into()), key("esc"), dim(" keep".into())]),
+            ]);
+        }
+        Confirm::Forget(ids, size) => {
+            let what = util::plural(ids.len() as u64, "kept session", "kept sessions");
+            lines.extend([
+                Line::default(),
+                Line::from(format!("Discard {what}, {}?", util::size(*size))),
+                Line::from(dim("Their files are gone elsewhere: this cannot be undone.".into())),
+                Line::default(),
+                Line::from(vec![key("y"), dim(" discard   ".into()), key("esc"), dim(" keep".into())]),
+            ]);
+        }
+        Confirm::CleanupOff => {
+            let file = util::tilde(&app.env.claude_dir().join("settings.json"), &app.env.home);
+            lines.extend([
+                Line::default(),
+                Line::from("Stop Claude Code deleting sessions by itself?"),
+                Line::default(),
+                Line::from(dim(format!("Sets cleanupPeriodDays to {} in", retention::OFF))),
+                Line::from(dim(util::fit_left(&file, room))),
+                Line::default(),
+                Line::from(dim("Its debug logs, pastes, rewind copies and the like then".into())),
+                Line::from(dim("stay too. This view is where to clear them out.".into())),
+                Line::default(),
+                Line::from(vec![key("y"), dim(" turn it off   ".into()), key("esc"), dim(" leave it".into())]),
             ]);
         }
         Confirm::Empty => {

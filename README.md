@@ -2,9 +2,9 @@
 
 A terminal interface for everything [Claude Code](https://code.claude.com) keeps on your disk: projects, sessions, memory, settings, prompt history, caches and logs.
 
-Read any session as a conversation, search all of them at once, export one as a web page, edit memory in your own editor, and see what is taking up space. The themes come from [obsession](#claudeman-and-obsession), a session viewer that runs in the browser, and it starts in Claude Web.
+Read any session as a conversation, search all of them at once, export one as a web page, edit memory in your own editor, and see what is taking up space and [clear it out yourself](#cleaning-up). The themes come from [obsession](#claudeman-and-obsession), a session viewer that runs in the browser, and it starts in Claude Web.
 
-![claudeman over a made-up freelancer's home: projects, a session with its diffs, a search across all of them, settings, memory, statistics and themes](docs/tour.webp)
+![claudeman over a made-up freelancer's home: projects and their worktrees, a session with its diffs, a search across all of them, settings, memory, cleanup, statistics and themes](docs/tour.webp)
 
 ## Install
 
@@ -33,13 +33,13 @@ Or build it, with [Rust](https://rustup.rs) 1.88 or newer:
 cargo install --locked --git https://github.com/specious/claudeman
 ```
 
-Then run `claudeman`. Press `?` for the keys.
+Then run `claudeman`. Press `?` or type `:help` for the keys and commands.
 
 ## Views
 
 | | View | What is in it |
 |---|---|---|
-| `1` | projects | Every directory you have worked in, with how many memory files and sessions each has, its sessions, and a preview of the selected one |
+| `1` | projects | Every directory you have worked in, [worktrees under their repository](#worktrees), with how many memory files and sessions each has, its sessions, and a preview of the selected one |
 | `2` | sessions | All sessions together: sort by date, size, tokens, cost or name |
 | `3` | memory | Auto memory, `CLAUDE.md` files and rules, everywhere they live |
 | `4` | config | Settings, commands, agents, skills, hooks, plans and plugin records, yours and each project's |
@@ -47,10 +47,43 @@ Then run `claudeman`. Press `?` for the keys.
 | `6` | history | Every prompt you have typed, with Claude's reply beside it; `↵` opens its session at that point |
 | `7` | stats | Disk use, tokens by model, activity calendar, busiest hours, tools |
 | `8` | trash | What you deleted here, until you empty it |
+| `9` | cleanup | [What could go](#cleaning-up): sessions worth a second look, leftovers of deleted ones, caches and logs |
 
 A session takes the whole screen. In it, tool calls and results are folded until opened, diffs have line numbers, and `l` goes into a subagent's own transcript. `F` follows a session that is still running.
 
 ![A session in claudeman, with two edits and a new test shown as diffs](docs/session.png)
+
+## Worktrees
+
+Claude Code files a session under the directory it ran in, so every git worktree is a project of its own and one repository's history is spread over many. claudeman lists worktrees under their repository. Select the repository for the sessions of all of them, each marked `⎇` with its worktree, or a worktree for its own. `za` folds a repository's worktrees away, `zM` and `zR` fold and unfold them all, and `:worktrees apart` lists every folder on its own again.
+
+For a session of a worktree that has been removed, `c` resumes it in the repository, and `Y` copies the command that does.
+
+Worktrees that Claude Code made, in `.claude/worktrees/`, are recognised even once removed, and any other linked worktree while it is there. One you made elsewhere and have since removed is recognised only if a session moved into it part way, which Claude Code records.
+
+## What a session did
+
+Beside each session, before it is opened:
+
+- **how it ended**: with a reply, on a question for you, interrupted, cut off mid-task, on a prompt with no reply, or on an error. The lists mark a question `?` and the other loose ends `!`;
+- **context**: how many tokens the last reply was made from, the most any was, and how often the conversation was compacted. Worth a look before resuming a large one;
+- **its last reply**, whole, below your prompts, or above them after `:reply above`;
+- **commits** it made and branches it pushed;
+- **files changed**, with lines added and removed. A click copies a path.
+
+The other way round, filter the sessions list (`/`):
+
+| Filter | Finds |
+|---|---|
+| `file:scan.rs` | sessions that changed a file whose path has this in it |
+| `commit:1a2b3c4` or `commit:fix the lock` | the session that made a commit, by its id or words of its subject |
+| `ended:question` | sessions waiting on you; also `interrupted`, `cutoff`, `unanswered`, `error`, `reply` |
+
+`:file`, `:commit` and `:ended` do the same from any view.
+
+**Files** are as Claude Code recorded them. Its editing tools always record what they changed; a command it ran (`sed`, a script, a formatter) only sometimes does. Files it had read that changed on disk by other means are listed apart, and `file:` finds those too.
+
+**Commits** are found by asking each repository what was committed while a session's `git commit` commands ran, since Claude Code itself notes only those git announced on screen. A commit made by a script, rewritten since, or in a directory that is gone is not found.
 
 ## Keys
 
@@ -62,18 +95,21 @@ They follow vim where vim has an answer.
 | `gg` `G` `^d` `^u` `^f` `^b` | Top, bottom, half page, page |
 | `↵` | Open |
 | `q` `Esc` | Back out of a session or a search; `q` quits from a list |
-| `1`–`8` `tab` | Switch view |
+| `1`–`9` `tab` | Switch view |
 | `/` | Filter the list (in files, find anywhere); find inside a session, then `n` `N` |
 | `S` | Search the text of every session and memory file (regular expressions; a capital makes it case-sensitive) |
 | `s` `r` | Sort by the next measure; reverse |
 | `{` `}` `K` `J` | Previous and next prompt; previous and next block |
 | `↵` `za` `zR` `zM` `a` | Fold or open one block, or all |
+| `za` `zR` `zM` | In projects: fold or unfold [worktrees](#worktrees) |
 | `T` | Show or hide thinking |
 | `e` | Edit in `$VISUAL` or `$EDITOR` (transcripts open read-only) |
 | `x` | Export a session to HTML |
 | `d` | Delete, after asking |
 | `u` `X` | Undo a delete; empty the trash, in its view |
 | `space` | Mark several sessions |
+| `K` | Keep a session [from Claude Code's cleanup](#cleaning-up), or stop keeping it |
+| `a` `A` | In cleanup: change what counts as old; turn Claude Code's own cleanup off |
 | `c` | Resume the session in `claude` |
 | `y` | Copy a path, a block of a session or a prompt |
 | `Y` | Copy a file's text (memory, config, files), a reply (history), or the command that resumes a session (for PowerShell on Windows) |
@@ -83,9 +119,43 @@ They follow vim where vim has an answer.
 | `t` `[` `]` | Choose a theme; previous, next |
 | `M` | Show values that look like secrets |
 | `R` | Reload |
-| `:` | Commands: `theme nord`, `grep …`, `mouse off`, `q` |
+| `:` | Commands: `help`, `theme nord`, `grep …`, `reply above`, `worktrees apart`, `mouse off`, `version`, `about`, `q` |
 
 With the mouse, a click selects, a second click opens or folds, and the wheel scrolls without moving the selection; the next key brings the view back to it. The border between two panes can be dragged, and double-clicked to put it back.
+
+## Cleaning up
+
+### What Claude Code deletes by itself
+
+Claude Code [deletes transcripts, and the files filed with them](https://code.claude.com/docs/en/claude-directory), once they are older than `cleanupPeriodDays`: **30 days unless you set it**. That takes sessions, their subagents and saved outputs, the file copies used for rewinding, debug logs, pastes, plans and more. Prompt history and auto memory stay. Sessions of the desktop app are passed over by default.
+
+There is no value for "never": `0` is rejected. To manage it yourself, set a very long period in `~/.claude/settings.json`:
+
+```json
+{
+  "cleanupPeriodDays": 36500
+}
+```
+
+In the cleanup view, `A` does this for you, after asking. The view says which period is in force, and warns of any project whose own settings shorten it.
+
+While cleanup is on, sessions within a week of being deleted say how many days they have left, and every session's preview says when. `K` **keeps** one: claudeman holds its own hard links to the session's files, which take no room while the originals exist and remain if Claude Code deletes them. Where a link cannot be made, such as across drives, it holds copies. What a session gains afterwards in new files, such as a subagent's transcript, is taken in when claudeman next starts or reloads (`R`). A kept session is marked `◆`. If Claude Code or anything else deletes it, it appears in the cleanup view, where `u` puts it back.
+
+How Claude Code measures age is not documented; claudeman counts from when a session was last written, which agrees with what it has been seen to delete. Treat the days left as an estimate.
+
+### Cleaning up by hand
+
+Turning automatic cleanup off means things pile up. View `9` lists what could go, with what each category is and how much room it takes:
+
+| | Offered |
+|---|---|
+| sessions | empty ones; brief ones; those whose project folder is gone; those of [worktrees](#worktrees) since removed; those not added to for 30, 90, 180 or 365 days (`a`); those over 20 MB |
+| left behind | rewind copies, saved outputs and task lists of sessions that have no transcript any more |
+| caches and logs | scratch folders, debug and MCP logs, large pastes, shell snapshots and old copies of `.claude.json`, a week old or more |
+
+Nothing is chosen for you. `d` on a category takes all of it; `↵` goes into it, where you can read each session first, `space` marks some and `d` takes those. Either way it asks first and says what will go. Running and kept sessions are never offered.
+
+What you delete goes to claudeman's trash, where `u` brings it back. **The room is freed when you empty the trash** (`X` in view 8), or at once if you answer `P`.
 
 ## Copying
 
@@ -101,6 +171,8 @@ Where the text goes:
 
 ```sh
 claudeman ls                                 # every session: id, date, size, project, title
+claudeman ls --file src/scan.rs              # those that changed such a file
+claudeman ls --commit 1a2b3c4                # the one that made a commit
 claudeman export 3f2a9c                      # one session, by the start of its id
 claudeman export 3f2a9c --theme nord -o out.html --no-thinking
 claudeman --dir /path/to/.claude ls          # some other Claude directory
@@ -132,20 +204,24 @@ Use obsession for a `/export` file, such as one somebody sent you, or on a machi
 
 ## What it changes on disk
 
-Browsing changes nothing under your Claude directory. It is written to only when you:
+Browsing changes nothing under your Claude directory. To find commits, reading a session runs `git log` where it committed, with the repository's signature checks and file monitor off; it writes nothing. Your Claude directory is written to only when you:
 
 - **edit** a file in your editor;
 - **write** a copy of something with `w`, to a path under it that you type. It asks before writing over a file, and will not write over a session, `.claude.json` or `.credentials.json`;
-- **delete**: the files move to claudeman's trash, and `u` puts them back. `P` deletes outright instead. A running session is refused. The trash takes up space until you empty it (`X` in the trash view);
+- **delete**, one thing or a whole cleanup category: the files move to claudeman's trash, and `u` puts them back. `P` deletes outright instead. A running session is refused. The trash takes up space until you empty it (`X` in the trash view);
+- **turn Claude Code's cleanup off** (`A`), which sets `cleanupPeriodDays` in your `settings.json` and leaves the rest of it as it was;
+- **bring back** a kept session;
 - **remove prompts** from `history.jsonl` as part of a delete, which is off unless you turn it on with `h`;
 - **resume** a session, which runs `claude`.
 
-claudeman keeps its own settings, a cache of session summaries (which holds titles and prompts, readable only by you) and the trash in:
+claudeman keeps its own settings, a cache of session summaries (which holds titles, prompts, each session's last reply, the files it changed and its commit subjects, readable only by you), the trash and kept sessions in:
 
-| | Settings | Cache | Trash |
+| | Settings | Cache | Trash and kept sessions |
 |---|---|---|---|
-| macOS, Linux | `~/.config/claudeman` | `~/.cache/claudeman` | `~/.local/share/claudeman/trash` |
-| Windows | `%APPDATA%\claudeman` | `%LOCALAPPDATA%\claudeman\cache` | `%LOCALAPPDATA%\claudeman\trash` |
+| macOS, Linux | `~/.config/claudeman` | `~/.cache/claudeman` | `~/.local/share/claudeman` |
+| Windows | `%APPDATA%\claudeman` | `%LOCALAPPDATA%\claudeman\cache` | `%LOCALAPPDATA%\claudeman` |
+
+A kept session is a full transcript, so it holds whatever the session read.
 
 The `XDG_*` variables are honoured, and `CLAUDEMAN_HOME` puts all three in one place.
 

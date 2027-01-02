@@ -104,23 +104,40 @@ fn quiet(command: &mut Command) -> &mut Command {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
 }
 
+/// The program that opens things as the system would.
+fn opener() -> Command {
+    Command::new(if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else if crate::paths::is_wsl() && which("wslview").is_some() {
+        "wslview"
+    } else {
+        "xdg-open"
+    })
+}
+
+fn start(mut command: Command) -> io::Result<()> {
+    let mut child = quiet(&mut command).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 /// Open a file or folder with whatever the system uses for it.
 pub fn open(target: &Path) -> io::Result<()> {
     // Explorer opens its default folder when given a forward slash.
     let target: OsString =
         if cfg!(windows) { target.to_string_lossy().replace('/', "\\").into() } else { target.into() };
-    let mut command = if cfg!(target_os = "macos") {
-        Command::new("open")
-    } else if cfg!(windows) {
-        Command::new("explorer")
-    } else if crate::paths::is_wsl() && which("wslview").is_some() {
-        Command::new("wslview")
-    } else {
-        Command::new("xdg-open")
-    };
-    let mut child = quiet(command.arg(target)).spawn()?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
+    let mut command = opener();
+    command.arg(target);
+    start(command)
+}
+
+/// Open a web page: its slashes stay as they are.
+pub fn browse(url: &str) -> io::Result<()> {
+    let mut command = opener();
+    command.arg(url);
+    start(command)
 }
 
 /// Show a file in the file manager, selected where the system can do that.

@@ -88,6 +88,18 @@ pub fn front_matter(path: &Path) -> (String, String) {
     (description, kind)
 }
 
+/// Drop what a worktree has only because it is checked out there: a file that
+/// is the same in the repository it belongs to, which is listed.
+fn without_copies(found: &mut Vec<Item>, project: &Project, cwd: &Path, projects: &[Project]) {
+    let Some(worktree) = &project.worktree else { return };
+    let repo = projects.iter().find(|p| p.name == worktree.repo).and_then(|p| p.cwd.as_deref());
+    let Some(repo) = repo.map(Path::new) else { return };
+    found.retain(|item| {
+        let Ok(rest) = item.path.strip_prefix(cwd) else { return true };
+        fs::read(repo.join(rest)).ok().is_none_or(|theirs| fs::read(&item.path).ok() != Some(theirs))
+    });
+}
+
 pub fn memory(env: &Env, projects: &[Project]) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     for dir in &env.claude_dirs {
@@ -107,12 +119,15 @@ pub fn memory(env: &Env, projects: &[Project]) -> Vec<Item> {
         if let Some(cwd) = project.cwd.as_ref().filter(|_| !project.gone).map(PathBuf::from) {
             // Instructions live with the code; the home directory's are listed above.
             if cwd != env.home {
+                let mut found = Vec::new();
                 for file in ["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"] {
-                    out.extend(item(&group, file.into(), cwd.join(file), "instructions"));
+                    found.extend(item(&group, file.into(), cwd.join(file), "instructions"));
                 }
                 for path in files_under(&cwd.join(".claude/rules"), 3, &|p| extension(p, &["md"])) {
-                    out.extend(item(&group, name_within(&path, &cwd), path, "rule"));
+                    found.extend(item(&group, name_within(&path, &cwd), path, "rule"));
                 }
+                without_copies(&mut found, project, &cwd, projects);
+                out.append(&mut found);
             }
         }
         let memory = project.dir.join("memory");
@@ -201,8 +216,11 @@ pub fn config(env: &Env, projects: &[Project]) -> Vec<Item> {
             continue;
         }
         let group = project.label.clone();
-        scope(&mut out, &group, &cwd.join(".claude"), &cwd);
-        out.extend(item(&group, ".mcp.json".into(), cwd.join(".mcp.json"), "mcp"));
+        let mut found = Vec::new();
+        scope(&mut found, &group, &cwd.join(".claude"), &cwd);
+        found.extend(item(&group, ".mcp.json".into(), cwd.join(".mcp.json"), "mcp"));
+        without_copies(&mut found, project, &cwd, projects);
+        out.append(&mut found);
     }
     out
 }

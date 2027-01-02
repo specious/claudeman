@@ -206,6 +206,12 @@ pub fn tilde(path: &Path, home: &Path) -> String {
     }
 }
 
+/// Whether a path is somewhere temporary files go.
+pub fn is_temporary(path: &Path) -> bool {
+    ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"].iter().any(|d| path.starts_with(d))
+        || path.starts_with(std::env::temp_dir())
+}
+
 /// Subsequence match scored like fzf's: the best alignment counts, runs and
 /// word starts rank first. Every space-separated word must match.
 pub fn fuzzy(needle: &str, haystack: &str) -> Option<i64> {
@@ -319,7 +325,7 @@ pub fn which(program: &str) -> Option<PathBuf> {
 }
 
 /// A name beside `path` to build it under.
-fn beside(path: &Path) -> PathBuf {
+pub fn beside(path: &Path) -> PathBuf {
     // Two threads may write the same file at once, each needing its own.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let mut tmp = path.as_os_str().to_owned();
@@ -335,6 +341,19 @@ pub fn copy_over(from: &Path, to: &Path) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     copied
+}
+
+/// Replace a file's contents in one step, leaving who may read it as it was.
+pub fn rewrite(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let Ok(permissions) = fs::metadata(path).map(|m| m.permissions()) else { return write_private(path, bytes) };
+    let tmp = beside(path);
+    let written = write_private(&tmp, bytes)
+        .and_then(|()| fs::set_permissions(&tmp, permissions))
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Write a file only its owner can read, replacing it in one step.

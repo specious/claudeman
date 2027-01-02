@@ -120,6 +120,7 @@ impl App {
                 Some((Source::Text(text), format!("prompt-{}.md", when.unwrap_or_default())))
             }
             View::Stats | View::Trash => None,
+            View::Cleanup if self.subject() == 0 => None,
             View::Projects if self.subject() == 0 => None,
             _ => {
                 let path = self.selected_file()?;

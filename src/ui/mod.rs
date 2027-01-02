@@ -1,8 +1,12 @@
 //! The terminal interface: what is on screen and what the keys do.
 
+mod about;
+mod clean;
 mod content;
 mod draw;
 mod files;
+mod groups;
+mod help;
 mod layout;
 pub mod markdown;
 mod mouse;
@@ -14,7 +18,7 @@ mod replies;
 mod tests;
 pub mod text;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,16 +33,20 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::cleanup::{self, Category, Kind};
 use crate::export;
 use crate::external;
+use crate::keep::{self, Kept};
 use crate::library::{self, Item};
 use crate::paths::{Env, Root};
+use crate::retention::{self, Retention};
 use crate::scan::{self, Live, Project, Scanned, Session};
 use crate::search;
 use crate::theme::{self, Palette};
 use crate::transcript::{self, Transcript};
 use crate::trash::{self, Plan};
 use crate::util;
+use crate::worktree;
 use reader::Reader;
 
 /// The pause in typing after which a filtered list previews its selection.
@@ -60,9 +68,10 @@ pub enum View {
     History,
     Stats,
     Trash,
+    Cleanup,
 }
 
-pub const VIEWS: [(View, &str); 8] = [
+pub const VIEWS: [(View, &str); 9] = [
     (View::Projects, "projects"),
     (View::Sessions, "sessions"),
     (View::Memory, "memory"),
@@ -71,6 +80,7 @@ pub const VIEWS: [(View, &str); 8] = [
     (View::History, "history"),
     (View::Stats, "stats"),
     (View::Trash, "trash"),
+    (View::Cleanup, "cleanup"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -224,14 +234,31 @@ pub struct ExportForm {
 pub const EXPORT_FIELDS: usize = 8;
 
 pub enum Confirm {
-    Delete { plan: Plan, history: bool, lines: usize },
+    Delete {
+        plan: Plan,
+        history: bool,
+        lines: usize,
+    },
     Purge(trash::Entry),
     Empty,
+    /// Discard claudeman's copies of sessions that are gone: their ids and size.
+    Forget(Vec<String>, u64),
+    /// Stop Claude Code deleting sessions by itself.
+    CleanupOff,
 }
 
 pub enum Popup {
-    Help(usize),
-    Themes { before: usize, list: List },
+    /// How far down it is, and a section asked for that it has yet to go to.
+    Help {
+        scroll: usize,
+        topic: Option<usize>,
+    },
+    About,
+    Weather,
+    Themes {
+        before: usize,
+        list: List,
+    },
     Confirm(Confirm),
     Export(Box<ExportForm>),
     Exported(PathBuf, u64),
@@ -288,6 +315,8 @@ pub enum Scan {
     Done,
     /// Disk use under the roots, and what the filter calls everything there.
     Sizes(Box<files::Measured>),
+    /// What deleted sessions left and caches hold, and the sessions kept.
+    Junk(Vec<Category>, Vec<Kept>, Vec<(String, u64)>),
 }
 
 pub enum Msg {
@@ -310,6 +339,8 @@ pub enum Click {
     Copy(usize),
     /// The border right of a pane.
     Border(usize),
+    /// The mark that folds the worktrees of a project.
+    Fold(usize),
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -322,6 +353,18 @@ struct Config {
     /// Pane widths of the views that have been resized.
     #[serde(default)]
     widths: BTreeMap<String, Vec<u16>>,
+    /// The age in days from which cleanup calls a session old.
+    #[serde(default)]
+    older: Option<u32>,
+    /// A session's last reply goes above its prompts rather than below.
+    #[serde(default)]
+    reply_above: bool,
+    /// Worktrees are listed as projects of their own.
+    #[serde(default)]
+    worktrees_apart: bool,
+    /// The repositories whose worktrees are folded away.
+    #[serde(default)]
+    folded: BTreeSet<String>,
 }
 
 fn yes() -> bool {
@@ -338,10 +381,10 @@ pub struct App {
     pub view: View,
     /// 0 is the first list, the last pane is the preview.
     pub pane: usize,
-    lists: [List; 8],
+    lists: [List; 9],
     /// The sessions of the selected project.
     project_sessions: List,
-    filters: [String; 8],
+    filters: [String; 9],
     pub sort: Sort,
     pub reverse: bool,
     pub marked: HashSet<PathBuf>,
@@ -357,6 +400,32 @@ pub struct App {
     pub sizes: HashMap<PathBuf, u64>,
     pub history: Vec<Typed>,
     pub trash: Vec<trash::Entry>,
+
+    /// What the cleanup view offers, rebuilt when what it is made from changes.
+    pub cleanup: Vec<Category>,
+    cleanup_stale: bool,
+    /// The selection among a cleanup category's items.
+    cleanup_items: List,
+    /// The part of cleanup that takes a look at the disk.
+    junk: Vec<Category>,
+    /// Whether that look has yet to come back.
+    looking: bool,
+    pub kept: Vec<Kept>,
+    pub retention: Retention,
+    /// The projects whose own settings say how long sessions are kept.
+    pub own_periods: Vec<(String, u64)>,
+    pub older: u32,
+    /// A session's preview puts its last reply above its prompts.
+    pub reply_above: bool,
+    /// Worktrees are listed as projects of their own.
+    pub apart: bool,
+    folded: BTreeSet<String>,
+    /// Beside `projects`: the repository each is a worktree of, and the
+    /// worktrees of each.
+    repo_of: Vec<Option<usize>>,
+    worktrees: Vec<Vec<usize>>,
+    /// Where each project's folder is in `projects`.
+    by_dir: HashMap<PathBuf, usize>,
 
     pub preview_scroll: usize,
     preview: Option<(String, pages::Page)>,
@@ -455,6 +524,21 @@ impl App {
             sizes: HashMap::new(),
             history: vec![],
             trash: vec![],
+            cleanup: vec![],
+            cleanup_stale: true,
+            cleanup_items: List::default(),
+            junk: vec![],
+            looking: false,
+            kept: vec![],
+            retention: Retention::default(),
+            own_periods: vec![],
+            older: config.older.filter(|d| clean::AGES.contains(d)).unwrap_or(clean::AGES[1]),
+            reply_above: config.reply_above,
+            apart: config.worktrees_apart,
+            folded: config.folded,
+            repo_of: vec![],
+            worktrees: vec![],
+            by_dir: HashMap::new(),
             preview_scroll: 0,
             preview: None,
             readers: vec![],
@@ -511,6 +595,10 @@ impl App {
         self.replies.forget();
         self.build_tree();
         self.preview = None;
+        self.retention = Retention::read(&self.env);
+        self.kept = keep::list(&self.env);
+        self.looking = true;
+        let running: Vec<String> = self.live.keys().cloned().collect();
 
         self.reloads += 1;
         let reload = self.reloads;
@@ -520,12 +608,27 @@ impl App {
         std::thread::spawn(move || {
             let send = |what| tx.send(Msg::Scan(reload, what));
             let (mut projects, sessions) = scan::discover(&env);
+            worktree::group(&mut projects, &env.home);
             scan::mark_gone(&mut projects);
             // Read here: a project on a slow disk must not hold up the keys.
             let memory = library::memory(&env, &projects);
             let config = library::config(&env, &projects);
+            let cwds: Vec<(String, String)> =
+                projects.iter().filter_map(|p| Some((p.label.clone(), p.cwd.clone()?))).collect();
             if send(Scan::Found(projects, sessions.clone(), memory, config)).is_err() {
                 return;
+            }
+            {
+                // Apart, so that a slow walk does not hold up the sessions.
+                let (env, tx, sessions) = (env.clone(), tx.clone(), sessions.clone());
+                std::thread::spawn(move || {
+                    keep::sync(&env, &sessions);
+                    // A session just begun may have no transcript yet.
+                    let ids = sessions.iter().map(|s| s.id.clone()).chain(running).collect();
+                    let junk = cleanup::junk(&env, &ids, util::now_ms());
+                    let own = retention::own_periods(cwds.iter().map(|(label, cwd)| (label.as_str(), cwd.as_str())));
+                    let _ = tx.send(Msg::Scan(reload, Scan::Junk(junk, keep::list(&env), own)));
+                });
             }
             let (scanned_tx, scanned_rx) = channel();
             let forward = tx.clone();
@@ -566,16 +669,35 @@ impl App {
                     }
                 }
                 self.scanning = sessions.len() + 1;
+                // One at the top of the list stays there as it is read again.
+                let moved = self.lists[View::Projects as usize].pos > 0;
+                let selected = moved.then(|| self.selected_project().map(|p| p.dir.clone())).flatten();
                 self.projects = projects;
                 self.sessions = sessions;
                 self.by_path = self.sessions.iter().enumerate().map(|(i, s)| (s.path.clone(), i)).collect();
+                // The lists of memory and config name projects as they were.
+                let learned = worktree::learn(&mut self.projects, &self.sessions, &self.env.home);
                 self.sort_projects();
+                self.select_project(selected.as_deref());
                 self.marked.retain(|p| self.by_path.contains_key(p));
                 self.memory = memory;
                 self.config = config;
+                if learned {
+                    self.refresh_library();
+                }
                 self.preview = None;
+                self.cleanup_stale = true;
+            }
+            Scan::Junk(junk, kept, own) => {
+                self.own_periods = own;
+                self.looking = false;
+                self.junk = junk;
+                self.kept = kept;
+                self.preview = None;
+                self.cleanup_stale = true;
             }
             Scan::Session(scanned) => {
+                self.cleanup_stale = true;
                 let at = self.by_path.get(&scanned.path).copied();
                 if let Some(s) = at.and_then(|i| self.sessions.get_mut(i)).filter(|s| s.path == scanned.path) {
                     s.disk = scanned.disk;
@@ -584,7 +706,10 @@ impl App {
                     self.preview = None;
                 }
             }
-            Scan::Done => self.scanning = 0,
+            Scan::Done => {
+                self.scanning = 0;
+                self.learn_worktrees();
+            }
             Scan::Sizes(measured) => {
                 self.sizing = false;
                 self.sizes = measured.sizes;
@@ -639,6 +764,11 @@ impl App {
         if let Some(view) = &mut self.search {
             view.settle();
         }
+        // Only while it is looked at: entering the view gathers it too.
+        if self.cleanup_stale && self.view == View::Cleanup {
+            self.gather_cleanup();
+            changed = true;
+        }
         self.read_wanted();
         if self.typed.is_some_and(|t| t.elapsed() >= SETTLE) {
             self.typed = None;
@@ -652,6 +782,7 @@ impl App {
             if !same {
                 self.live = live;
                 self.preview = None;
+                self.cleanup_stale = true;
                 changed = true;
             }
             if let Some(r) = self.readers.last_mut()
@@ -675,7 +806,7 @@ impl App {
     }
 
     pub fn busy(&self) -> bool {
-        self.scanning > 0
+        self.scanning > 0 || self.looking
     }
 
     /// The preview asks for a session's replies, or no longer does.
@@ -730,6 +861,7 @@ impl App {
             |name: &str| self.sessions.iter().filter(|s| s.project == name).map(|s| s.mtime).max().unwrap_or(0);
         let keys: HashMap<String, i64> = self.projects.iter().map(|p| (p.name.clone(), newest(&p.name))).collect();
         self.projects.sort_by(|a, b| keys[&b.name].cmp(&keys[&a.name]).then_with(|| a.label.cmp(&b.label)));
+        self.relate();
     }
 
     pub fn say(&mut self, text: impl Into<String>) {
@@ -764,14 +896,6 @@ impl App {
         scored.into_iter().map(|(_, i)| i).collect()
     }
 
-    pub fn project_rows(&self) -> Vec<usize> {
-        // Without the home directory's own letters, which every path shares.
-        self.matching(View::Projects, &self.projects, |p| {
-            let cwd = p.cwd.as_deref().map(|c| util::tilde(Path::new(c), &self.env.home));
-            format!("{} {}", p.label, cwd.unwrap_or_default())
-        })
-    }
-
     fn session_order(&self, rows: &mut [usize]) {
         let s = |i: usize| &self.sessions[i];
         match self.sort {
@@ -792,26 +916,30 @@ impl App {
         }
     }
 
-    pub fn selected_project(&self) -> Option<&Project> {
-        let rows = self.project_rows();
-        rows.get(self.lists[View::Projects as usize].pos.min(rows.len().saturating_sub(1))).map(|&i| &self.projects[i])
-    }
-
     /// Sessions of the current view, as indices into `sessions`.
     pub fn session_rows(&self) -> Vec<usize> {
         if self.view == View::Projects {
-            let Some(project) = self.selected_project() else { return vec![] };
+            let Some(at) = self.selected_project_at() else { return vec![] };
+            let dirs: HashSet<&Path> = self.members(at).map(|i| self.projects[i].dir.as_path()).collect();
             let mut rows: Vec<usize> = (0..self.sessions.len())
-                .filter(|&i| {
-                    let s = &self.sessions[i];
-                    s.project == project.name && project.dir.parent() == s.path.parent().and_then(Path::parent)
-                })
+                .filter(|&i| self.sessions[i].path.parent().is_some_and(|d| dirs.contains(d)))
                 .collect();
             self.session_order(&mut rows);
             return rows;
         }
         if self.filters[View::Sessions as usize].is_empty() {
             let mut rows: Vec<usize> = (0..self.sessions.len()).collect();
+            self.session_order(&mut rows);
+            return rows;
+        }
+        if let Some((key, value)) = clean::question(&self.filters[View::Sessions as usize]) {
+            let mut rows: Vec<usize> = (0..self.sessions.len())
+                .filter(|&i| {
+                    let s = &self.sessions[i];
+                    let running = self.live.contains_key(&s.id);
+                    s.summary.as_ref().is_some_and(|x| clean::answers(x, key, value, running))
+                })
+                .collect();
             self.session_order(&mut rows);
             return rows;
         }
@@ -957,12 +1085,18 @@ impl App {
             View::Files => self.tree_rows(),
             View::History => self.history_rows(),
             View::Trash => self.trash_rows(),
+            View::Cleanup => self.candidate_rows(),
             View::Stats => vec![],
         }
     }
 
     fn clear_filter(&mut self) {
         let view = self.view as usize;
+        if self.view == View::Cleanup {
+            self.filters[view].clear();
+            self.cleanup_items = List::default();
+            return;
+        }
         if self.view == View::Files {
             let selected = self.selected_node().map(|n| n.path.clone());
             self.filters[view].clear();
@@ -980,6 +1114,15 @@ impl App {
         }
     }
 
+    /// The selection and scroll of a list pane of a view.
+    fn list_of(&mut self, view: View, pane: usize) -> &mut List {
+        match view {
+            View::Projects if pane == 1 => &mut self.project_sessions,
+            View::Cleanup if pane == 1 => &mut self.cleanup_items,
+            _ => &mut self.lists[view as usize],
+        }
+    }
+
     /// The list the keys move, and how many items it has.
     fn active(&mut self) -> (&mut List, usize) {
         let len = match self.view {
@@ -991,20 +1134,18 @@ impl App {
             View::Files => self.tree_rows().len(),
             View::History => self.history_rows().len(),
             View::Trash => self.trash_rows().len(),
+            View::Cleanup if self.pane == 1 => self.candidate_rows().len(),
+            View::Cleanup => self.cleanup.len(),
             View::Stats => 0,
         };
-        let list = if self.view == View::Projects && self.pane == 1 {
-            &mut self.project_sessions
-        } else {
-            &mut self.lists[self.view as usize]
-        };
+        let list = self.list_of(self.view, self.pane);
         list.pos = list.pos.min(len.saturating_sub(1));
         (list, len)
     }
 
     pub fn panes(&self) -> usize {
         match self.view {
-            View::Projects => 3,
+            View::Projects | View::Cleanup => 3,
             View::Stats => 1,
             _ => 2,
         }
@@ -1024,6 +1165,10 @@ impl App {
             View::Projects => {
                 let rows = self.session_rows();
                 rows.get(self.project_sessions.pos.min(rows.len().saturating_sub(1))).map(|&i| &self.sessions[i])
+            }
+            View::Cleanup if self.subject() > 0 => {
+                let (category, candidate) = self.selected_candidate()?;
+                category.of_sessions().then(|| self.sessions.iter().find(|s| s.path == candidate.path)).flatten()
             }
             _ => None,
         }
@@ -1060,12 +1205,18 @@ impl App {
             return Some(r.path.clone());
         }
         match self.view {
-            View::Projects if self.subject() == 0 => self.selected_project().map(|p| p.dir.clone()),
+            // A repository nothing was run in has no folder of Claude's: its own.
+            View::Projects if self.subject() == 0 => self.selected_project().map(|p| match &p.cwd {
+                Some(cwd) if p.stand_in => PathBuf::from(cwd),
+                _ => p.dir.clone(),
+            }),
             View::Projects | View::Sessions => self.selected_session().map(|s| s.path.clone()),
             View::Memory | View::Config => self.selected_item().map(|i| i.path.clone()),
             View::Files => self.selected_node().map(|n| n.path.clone()),
             View::History => Some(self.env.claude_dir().join("history.jsonl")),
             View::Trash => self.selected_trash().map(|e| e.dir.clone()),
+            View::Cleanup if self.subject() == 0 => None,
+            View::Cleanup => self.selected_candidate().map(|(_, c)| c.path.clone()),
             View::Stats => Some(self.env.claude_dir().to_path_buf()),
         }
     }
@@ -1201,6 +1352,10 @@ impl App {
             sort: self.sort,
             mouse: self.mouse,
             widths: self.widths.clone(),
+            older: Some(self.older),
+            reply_above: self.reply_above,
+            worktrees_apart: self.apart,
+            folded: self.folded.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&config) {
             let _ = util::write_private(&self.env.app_config.join("config.json"), &bytes);
@@ -1237,6 +1392,10 @@ impl App {
         self.marked.clear();
         if view == View::Trash {
             self.trash = trash::list(&self.env);
+        }
+        if view == View::Cleanup {
+            self.retention = Retention::read(&self.env);
+            self.gather_cleanup();
         }
     }
 
@@ -1286,6 +1445,16 @@ impl App {
             }
             View::History => self.open_history(),
             View::Memory | View::Config | View::Trash => self.pane = 1,
+            View::Cleanup if self.subject() == 0 => {
+                if !self.candidate_rows().is_empty() {
+                    self.pane = 1;
+                    self.cleanup_items = List::default();
+                }
+            }
+            View::Cleanup => match self.selected_session().map(|s| (s.path.clone(), s.title())) {
+                Some((path, title)) => self.open_session(path, title, None),
+                None => self.pane = 2,
+            },
             View::Stats => {}
         }
     }
@@ -1355,7 +1524,14 @@ impl App {
         if let Some(r) = self.readers.last() {
             return self.sessions.iter().filter(|s| s.path == r.path).collect();
         }
-        if !matches!(self.view, View::Projects | View::Sessions) {
+        // With the focus on the projects, no session has been chosen.
+        if self.view == View::Projects && self.subject() == 0 {
+            return vec![];
+        }
+        let in_cleanup = self.view == View::Cleanup
+            && self.subject() > 0
+            && self.selected_category().is_some_and(Category::of_sessions);
+        if !matches!(self.view, View::Projects | View::Sessions) && !in_cleanup {
             return vec![];
         }
         if self.marked.is_empty() {
@@ -1369,6 +1545,9 @@ impl App {
         if let Some(entry) = (self.view == View::Trash).then(|| self.selected_trash()).flatten() {
             self.popup = Some(Popup::Confirm(Confirm::Purge(entry.clone())));
             return;
+        }
+        if self.view == View::Cleanup && self.readers.is_empty() {
+            return self.ask_clean();
         }
         let plan = if !self.readers.is_empty()
             || matches!(self.view, View::Sessions)
@@ -1427,8 +1606,10 @@ impl App {
                     } else if permanent {
                         self.say(format!("deleted {} ({})", util::fit(&plan.label, 40), util::size(plan.size())));
                     } else {
-                        self.say(format!("moved {} to the trash · u undoes", util::fit(&plan.label, 40)));
+                        let (label, size) = (util::fit(&plan.label, 40), util::size(plan.size()));
+                        self.say(format!("moved {label} to the trash · u undoes · X in 8 frees {size}"));
                     }
+                    self.forget_deleted();
                     self.marked.clear();
                     self.readers.clear();
                     let gone = |p: &Path| fs::symlink_metadata(p).is_err();
@@ -1454,16 +1635,19 @@ impl App {
                 }
                 self.trash = trash::list(&self.env);
             }
+            Confirm::Forget(ids, _) => self.forget_kept(&ids),
+            Confirm::CleanupOff => self.turn_cleanup_off(),
         }
     }
 
     fn restore(&mut self, entry: Option<trash::Entry>) {
         let Some(entry) = entry else { return self.fail("the trash is empty") };
-        match trash::restore(&entry) {
+        match trash::restore(&self.env, &entry) {
             Ok(o) if o.errors.is_empty() => self.say(format!("restored {}", util::fit(&entry.manifest.label, 50))),
             Ok(o) => self.fail(format!("not restored: {}", o.errors[0])),
             Err(e) => self.fail(format!("could not restore: {e}")),
         }
+        self.kept = keep::list(&self.env);
         self.reload();
         self.refresh_library();
     }
@@ -1471,7 +1655,9 @@ impl App {
     fn ask_export(&mut self) {
         let session = match (self.readers.last(), self.view) {
             (Some(r), _) => Some((r.path.clone(), r.title.clone())),
-            (None, View::Projects | View::Sessions) => self.selected_session().map(|s| (s.path.clone(), s.title())),
+            (None, View::Projects | View::Sessions | View::Cleanup) => {
+                self.selected_session().map(|s| (s.path.clone(), s.title()))
+            }
             (None, View::History) => {
                 let id = self.selected_history().map(|h| h.session.clone());
                 self.sessions.iter().find(|s| Some(&s.id) == id.as_ref()).map(|s| (s.path.clone(), s.title()))
@@ -1529,10 +1715,9 @@ impl App {
         }
         let Some(mut path) = self.selected_path() else { return };
         if self.view == View::Projects && self.subject() == 0 {
-            let index = path.join("memory/MEMORY.md");
-            if !index.is_file() {
+            let Some(index) = self.selected_project_at().and_then(|at| self.memory_index(at)) else {
                 return self.fail("this project has no memory index");
-            }
+            };
             path = index;
         }
         if path.is_dir() {
@@ -1561,7 +1746,7 @@ impl App {
         if self.live.contains_key(&s.id) {
             return self.fail("that session is already running");
         }
-        let cwd = self.session_cwd(s).map(PathBuf::from);
+        let cwd = self.resume_dir(s).map(PathBuf::from);
         self.request = Some(External::Resume { id: s.id.clone(), cwd, config: self.session_config(s) });
     }
 
@@ -1570,6 +1755,18 @@ impl App {
             .as_ref()
             .and_then(|x| x.cwd.clone())
             .or_else(|| self.projects.iter().find(|p| p.name == s.project)?.cwd.clone())
+    }
+
+    /// Where to run `claude` to continue a session: where it ran, or for one of
+    /// a worktree since removed, the repository, which Claude Code finds it from.
+    fn resume_dir(&self, s: &Session) -> Option<String> {
+        let ran = self.session_cwd(s)?;
+        if Path::new(&ran).is_dir() {
+            return Some(ran);
+        }
+        let worktree = s.path.parent().and_then(|dir| self.project_in(dir)).and_then(|p| p.worktree.as_ref());
+        let repo = worktree.and_then(|w| self.projects.iter().find(|p| p.name == w.repo)?.cwd.clone());
+        Some(repo.filter(|repo| Path::new(repo).is_dir()).unwrap_or(ran))
     }
 
     /// The configuration directory to point `claude` at, if not its own choice.
@@ -1583,7 +1780,7 @@ impl App {
             Some(r) => self.sessions.iter().find(|s| s.path == r.path)?,
             None => self.selected_session()?,
         };
-        Some(external::resume_command(&s.id, self.session_cwd(s).as_deref(), self.session_config(s).as_deref()))
+        Some(external::resume_command(&s.id, self.resume_dir(s).as_deref(), self.session_config(s).as_deref()))
     }
 
     fn yank(&mut self, text: Option<String>) {
@@ -1635,9 +1832,36 @@ impl App {
                 }
             }
             "export" => self.ask_export(),
+            "file" | "commit" | "ended" if !rest.is_empty() => {
+                self.goto(View::Sessions);
+                self.filters[View::Sessions as usize] = format!("{word}:{rest}");
+                self.lists[View::Sessions as usize] = List::default();
+            }
+            "keep" => self.toggle_keep(),
             "delete" | "rm" => self.ask_delete(),
             "grep" | "search" if !rest.is_empty() => self.start_search(rest.to_string()),
             "reload" | "r!" => self.reload(),
+            // As vim shortens it.
+            "h" | "he" | "hel" | "help" => self.help(rest),
+            "about" => self.popup = Some(Popup::About),
+            "ve" | "ver" | "version" => {
+                let line = self.version_line();
+                self.say(line);
+            }
+            "weather" => self.popup = Some(Popup::Weather),
+            "worktrees" => self.set_worktrees(rest),
+            "reply" => {
+                self.reply_above = match rest {
+                    "above" => true,
+                    "below" => false,
+                    "" => !self.reply_above,
+                    _ => return self.fail("reply above, or reply below".to_string()),
+                };
+                self.preview = None;
+                self.save_config();
+                let place = if self.reply_above { "above" } else { "below" };
+                self.say(format!("the last reply goes {place} the prompts"));
+            }
             "mouse" => {
                 self.mouse = rest != "off";
                 self.save_config();
@@ -1705,7 +1929,11 @@ impl App {
         match self.mode {
             Mode::Filter => {
                 self.filters[self.view as usize] = self.input.text.clone();
-                self.lists[self.view as usize] = List::default();
+                if self.view == View::Cleanup {
+                    self.cleanup_items = List::default();
+                } else {
+                    self.lists[self.view as usize] = List::default();
+                }
                 self.preview_scroll = 0;
                 if self.view == View::Files {
                     self.find_files();
@@ -1798,6 +2026,7 @@ impl App {
         if let Some(first) = self.pending.take() {
             match (first, key.code) {
                 ('g', KeyCode::Char('g')) => return self.jump_to_edge(false),
+                ('z', KeyCode::Char(c)) if self.readers.is_empty() && self.folds() => return self.fold(c),
                 ('z', KeyCode::Char(c)) if !self.readers.is_empty() => {
                     let r = self.readers.last_mut().expect("checked");
                     match c {
@@ -1813,8 +2042,8 @@ impl App {
         }
         match key.code {
             KeyCode::Char('g') if !ctrl => self.pending = Some('g'),
-            KeyCode::Char('z') if !ctrl && !self.readers.is_empty() => self.pending = Some('z'),
-            KeyCode::Char('?') => self.popup = Some(Popup::Help(0)),
+            KeyCode::Char('z') if !ctrl && (!self.readers.is_empty() || self.folds()) => self.pending = Some('z'),
+            KeyCode::Char('?') => self.help(""),
             KeyCode::Char(':') => self.start_input(Mode::Command, ""),
             KeyCode::Char('S') => self.start_input(Mode::Grep, ""),
             KeyCode::Char('t') => self.open_themes(),
@@ -1865,9 +2094,21 @@ impl App {
         list.step(delta, len);
         if list.pos != before {
             self.preview_scroll = 0;
-            if self.view == View::Projects && self.pane == 0 {
-                self.project_sessions = List::default();
-            }
+            self.changed_group();
+        }
+    }
+
+    /// The first list's selection moved: the list it leads to starts over.
+    fn changed_group(&mut self) {
+        if self.pane != 0 {
+            return;
+        }
+        if self.view == View::Projects {
+            self.project_sessions = List::default();
+        }
+        if self.view == View::Cleanup {
+            self.cleanup_items = List::default();
+            self.marked.clear();
         }
     }
 
@@ -2004,7 +2245,7 @@ impl App {
                     self.pane = self.pane.saturating_sub(1);
                 }
             }
-            KeyCode::Char(c @ '1'..='8') => self.goto(VIEWS[c as usize - '1' as usize].0),
+            KeyCode::Char(c @ '1'..='9') => self.goto(VIEWS[c as usize - '1' as usize].0),
             KeyCode::Tab => self.goto(VIEWS[(self.view as usize + 1) % VIEWS.len()].0),
             KeyCode::BackTab => self.goto(VIEWS[(self.view as usize + VIEWS.len() - 1) % VIEWS.len()].0),
             KeyCode::Char('j') | KeyCode::Down => self.moved(1),
@@ -2018,6 +2259,10 @@ impl App {
                 self.pane = if self.preview_focused() { 0 } else { self.pane };
                 if self.view == View::Projects {
                     self.pane = 0;
+                }
+                // In cleanup it is the items that are filtered.
+                if self.view == View::Cleanup {
+                    self.pane = 1;
                 }
                 // A new search starts empty, as in vim; what was selected stays.
                 self.clear_filter();
@@ -2043,10 +2288,12 @@ impl App {
                 self.say(if self.reveal { "secrets shown" } else { "secrets hidden" });
             }
             KeyCode::Char(' ') => {
-                if matches!(self.view, View::Projects | View::Sessions)
-                    && !(self.view == View::Projects && self.subject() == 0)
-                    && let Some(path) = self.selected_session().map(|s| s.path.clone())
-                {
+                let markable = match self.view {
+                    View::Sessions => true,
+                    View::Projects | View::Cleanup => self.subject() > 0,
+                    _ => false,
+                };
+                if markable && let Some(path) = self.selected_path() {
                     if !self.marked.remove(&path) {
                         self.marked.insert(path);
                     }
@@ -2054,6 +2301,11 @@ impl App {
                 }
             }
             KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(),
+            KeyCode::Char('u')
+                if self.view == View::Cleanup && self.selected_category().is_some_and(|c| c.kind == Kind::Removed) =>
+            {
+                self.bring_back()
+            }
             KeyCode::Char('u') => {
                 let newest = trash::list(&self.env).into_iter().next();
                 let entry = if self.view == View::Trash { self.selected_trash().cloned() } else { newest };
@@ -2062,6 +2314,9 @@ impl App {
             KeyCode::Char('X') if self.view == View::Trash && !self.trash.is_empty() => {
                 self.popup = Some(Popup::Confirm(Confirm::Empty));
             }
+            KeyCode::Char('K') => self.toggle_keep(),
+            KeyCode::Char('a') if self.view == View::Cleanup => self.next_age(),
+            KeyCode::Char('A') if self.view == View::Cleanup => self.ask_cleanup_off(),
             KeyCode::Char('x') => self.ask_export(),
             KeyCode::Char('e') => self.edit(),
             KeyCode::Char('c') => self.resume(),
@@ -2134,12 +2389,12 @@ impl App {
             }
             return;
         }
-        if self.view == View::Projects && self.pane == 0 {
+        if matches!(self.view, View::Projects | View::Cleanup) && self.pane == 0 {
             return self.open_selected();
         }
         if self.pane + 1 < self.panes() {
             self.pane += 1;
-        } else if matches!(self.view, View::Projects | View::Sessions) {
+        } else if matches!(self.view, View::Projects | View::Sessions | View::Cleanup) {
             self.pane -= 1;
             self.open_selected();
         }
@@ -2149,11 +2404,9 @@ impl App {
         let Some(popup) = self.popup.take() else { return };
         let close = matches!(key.code, KeyCode::Esc | KeyCode::Char('q'));
         match popup {
-            Popup::Help(scroll) => match key.code {
-                KeyCode::Char('j') | KeyCode::Down => self.popup = Some(Popup::Help(scroll + 1)),
-                KeyCode::Char('k') | KeyCode::Up => self.popup = Some(Popup::Help(scroll.saturating_sub(1))),
-                _ => {}
-            },
+            Popup::Help { scroll, .. } => self.help_key(key, scroll),
+            Popup::About => self.about_key(key),
+            Popup::Weather => {}
             Popup::Themes { before, mut list } => {
                 let n = theme::all().len();
                 match key.code {
@@ -2238,7 +2491,7 @@ impl App {
     /// The wheel moves a view and leaves the selection where it is.
     fn wheel(&mut self, delta: isize, pane: Option<usize>) {
         match &mut self.popup {
-            Some(Popup::Help(scroll)) => *scroll = scroll.saturating_add_signed(delta),
+            Some(Popup::Help { scroll, .. }) => *scroll = scroll.saturating_add_signed(delta),
             Some(Popup::Themes { list, .. }) => list.top = list.top.saturating_add_signed(delta),
             Some(_) => {}
             None => {
@@ -2250,10 +2503,8 @@ impl App {
                 } else if let Some(pane) = pane {
                     if pane + 1 == self.panes() {
                         self.preview_scroll = self.preview_scroll.saturating_add_signed(delta);
-                    } else if self.view == View::Projects && pane == 1 {
-                        self.project_sessions.top = self.project_sessions.top.saturating_add_signed(delta);
                     } else {
-                        let list = &mut self.lists[self.view as usize];
+                        let list = self.list_of(self.view, pane);
                         list.top = list.top.saturating_add_signed(delta);
                     }
                 }

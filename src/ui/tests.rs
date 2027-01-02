@@ -12,6 +12,7 @@ use ratatui::style::Modifier;
 use serde_json::json;
 
 use super::*;
+use crate::scan;
 use crate::transcript::tests::{assistant, user, write_session};
 
 const SESSIONS: usize = 40;
@@ -68,7 +69,7 @@ impl Screen {
         env.app_data = base.join("data");
         let mut app = App::new(env, None);
         app.clipboard = record;
-        while app.scanning > 0 || app.sizes.is_empty() {
+        while app.busy() || app.sizes.is_empty() {
             app.poll();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -247,6 +248,11 @@ fn every_view_draws_at_any_size() {
         for code in [KeyCode::Char('?'), KeyCode::Esc, KeyCode::Char('t'), KeyCode::Esc] {
             s.key(code);
         }
+        for command in [":help mouse", ":about", ":weather"] {
+            s.keys(command);
+            s.key(KeyCode::Enter);
+            s.key(KeyCode::Esc);
+        }
     }
 }
 
@@ -381,6 +387,193 @@ fn the_projects_list_names_its_columns() {
     assert!(!s.row(2).contains("memory") && s.row(2).contains("sessions"), "{}", s.row(2));
 }
 
+/// A session that changed a file, committed it and then asked something.
+fn worked(s: &Screen) -> PathBuf {
+    let call = |id: &str, name: &str| json!({"type": "tool_use", "id": id, "name": name, "input": {}});
+    let result = |uuid: &str, id: &str, extra: serde_json::Value| {
+        json!({"type": "user", "uuid": uuid, "toolUseResult": extra, "timestamp": "2026-12-02T10:00:00Z",
+               "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}})
+    };
+    let patch = json!({"filePath": "/w/p/src/lib.rs", "structuredPatch": [{"lines": [" a", "-b", "+c", "+d"]}]});
+    let shell = json!({"stdout": "[main 1a2b3c4] Fix the lock\n 1 file changed",
+        "gitOperation": {"commit": {"sha": "1a2b3c4", "kind": "committed"}, "push": {"branch": "main"}},
+        "bashEditDiff": {"files": [{"filePath": "/w/p/notes.md", "hunks": [{"lines": ["+x"]}], "created": true}],
+                         "changedFiles": ["/w/p/notes.md", "/w/p/big.bin"]}});
+    write_session(
+        &s.base.join("claude/projects/-w-p"),
+        "worked",
+        &[
+            user("u1", None, "fix it"),
+            assistant("a1", "u1", call("t1", "Edit")),
+            result("r1", "t1", patch.clone()),
+            // Written again by a resume.
+            result("r1", "t1", patch),
+            assistant("a2", "r1", call("t2", "Bash")),
+            result("r2", "t2", shell),
+            json!({"type": "attachment", "attachment": {"type": "edited_text_file", "filename": "/w/p/by_hand.rs"}}),
+            json!({"type": "attachment", "attachment": {"type": "edited_text_file", "filename": "/w/p/src/lib.rs"}}),
+            assistant("a3", "r2", json!({"type": "text", "text": "Done. Shall I tag it?"})),
+        ],
+    )
+}
+
+#[test]
+fn a_session_says_what_it_did_and_is_found_by_it() {
+    let mut s = Screen::new("did", 160, 50);
+    let path = worked(&s);
+    s.keys("R");
+    s.settle();
+    let summary = s.app.sessions.iter().find(|x| x.path == path).and_then(|x| x.summary.clone()).unwrap();
+    let files: Vec<_> = summary.files.iter().map(|f| (f.path.as_str(), f.added, f.removed, f.created)).collect();
+    assert_eq!(files, [("/w/p/src/lib.rs", 2, 1, false), ("/w/p/notes.md", 1, 0, true), ("/w/p/big.bin", 0, 0, false)]);
+    assert_eq!(summary.noticed, ["/w/p/by_hand.rs"]);
+    assert_eq!(summary.commits[0].subject, "Fix the lock");
+    assert_eq!(
+        (summary.pushed.as_slice(), summary.ending, summary.context),
+        (&["main".to_string()][..], scan::Ending::Asked, 5)
+    );
+
+    for filter in ["file:LIB.rs", "file:by_hand", "commit:1a2b", "commit:the lock", "ended:question"] {
+        s.keys("2/");
+        s.keys(filter);
+        s.key(KeyCode::Enter);
+        assert!(s.text().contains("sessions · 1 · by recent"), "{filter}: {}", s.text());
+        s.key(KeyCode::Esc);
+    }
+    s.keys(":file lib.rs");
+    s.key(KeyCode::Enter);
+    let shown = s.text();
+    for expected in ["on a question for you", "3 files · +3 −1 · 1 commit · pushed", "Fix the lock", "src/lib.rs"]
+    {
+        assert!(shown.contains(expected), "{expected}: {shown}");
+    }
+    assert!(s.row(s.find("fix it").1).contains("? "), "{shown}");
+}
+
+#[test]
+fn cleanup_offers_what_can_go_and_takes_it_back() {
+    let mut s = Screen::new("cleanup", 160, 40);
+    let empty = write_session(&s.base.join("claude/projects/-w-p"), "none", &[user("u1", None, "never mind")]);
+    s.keys("R");
+    s.settle();
+    s.keys("9");
+    let shown = s.text();
+    assert!(shown.contains("Claude deletes after 30 days"), "{shown}");
+    assert!(shown.contains("empty") && shown.contains("brief"), "{shown}");
+    // The first category holds the one with no reply.
+    s.keys("d");
+    assert!(s.text().contains("Delete “never mind”?"), "{}", s.text());
+    s.keys("y");
+    s.settle();
+    assert!(!empty.exists() && s.app.cleanup.iter().all(|c| c.kind != crate::cleanup::Kind::Empty), "{}", s.text());
+    s.keys("u");
+    s.settle();
+    assert!(empty.exists());
+
+    // Marked items go, the rest of their category stays.
+    s.keys("9");
+    s.keys("jl  d");
+    assert!(s.text().contains("2 items on disk"), "{}", s.text());
+    s.keys("y");
+    s.settle();
+    assert_eq!(s.app.sessions.len(), SESSIONS - 1);
+
+    // What a filter hides is not taken with the rest of its category.
+    s.keys("9/number 3");
+    s.key(KeyCode::Enter);
+    s.keys("hd");
+    let shown = s.text();
+    assert!(shown.contains("items on disk") && !shown.contains("• prompt number 20"), "{shown}");
+    s.key(KeyCode::Esc);
+    s.key(KeyCode::Esc);
+
+    // Turning Claude Code's cleanup off says so in its settings.
+    s.keys("9A");
+    s.keys("y");
+    let settings = fs::read_to_string(s.base.join("claude/settings.json")).unwrap();
+    assert!(settings.contains("\"cleanupPeriodDays\": 36500"), "{settings}");
+    assert!(s.text().contains("Claude's cleanup: off"), "{}", s.text());
+}
+
+#[test]
+fn a_kept_session_is_brought_back_after_it_is_deleted() {
+    let mut s = Screen::new("keep", 160, 40);
+    s.keys("2");
+    let path = s.app.selected_session().unwrap().path.clone();
+    s.keys("K");
+    assert!(s.text().contains("◆ "), "{}", s.text());
+    let whole = fs::read(&path).unwrap();
+    // As Claude Code's cleanup does.
+    fs::remove_file(&path).unwrap();
+    s.keys("R");
+    s.settle();
+    s.keys("9");
+    assert!(s.text().contains("deleted elsewhere"), "{}", s.text());
+    while s.app.selected_category().unwrap().kind != crate::cleanup::Kind::Removed {
+        s.keys("j");
+    }
+    s.keys("lu");
+    s.settle();
+    assert_eq!(fs::read(&path).unwrap(), whole);
+    assert!(s.app.is_kept(&path.file_stem().unwrap().to_string_lossy()));
+}
+
+#[test]
+fn undoing_a_delete_keeps_the_session_again() {
+    let mut s = Screen::new("keep-undo", 160, 40);
+    s.keys("2");
+    let path = s.app.selected_session().unwrap().path.clone();
+    let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+    s.keys("Kdy");
+    s.settle();
+    assert!(!path.exists() && !s.app.is_kept(&id));
+    s.keys("u");
+    s.settle();
+    assert!(path.exists() && s.app.is_kept(&id), "{}", s.text());
+    // Deleted outright, the copy goes too.
+    assert_eq!(s.app.selected_session().unwrap().path, path);
+    s.keys("dP");
+    s.settle();
+    assert!(!path.exists());
+    assert!(crate::keep::list(&s.app.env).is_empty());
+}
+
+#[test]
+fn keeping_takes_a_session_that_is_selected() {
+    let mut s = Screen::new("keep-projects", 160, 40);
+    // The focus is on the projects, where no session has been chosen.
+    s.keys("K:keep");
+    s.key(KeyCode::Enter);
+    assert!(crate::keep::list(&s.app.env).is_empty(), "{}", s.text());
+    s.keys("lK");
+    assert_eq!(crate::keep::list(&s.app.env).len(), 1, "{}", s.text());
+}
+
+#[test]
+fn a_sessions_preview_shows_its_last_reply_whole() {
+    let mut s = Screen::new("last-reply", 160, 40);
+    s.keys("2lG");
+    assert!(s.text().contains("Paragraph 29 of reply"), "{}", s.text());
+}
+
+#[test]
+fn a_sessions_last_reply_goes_below_its_prompts_unless_asked() {
+    // Tall enough to show the whole preview.
+    let mut s = Screen::new("reply-order", 160, 120);
+    let order = |s: &Screen| s.find("── prompts").1 < s.find("── last reply").1;
+    s.keys("2");
+    assert!(order(&s), "{}", s.text());
+    s.keys(":reply above");
+    s.key(KeyCode::Enter);
+    assert!(!order(&s), "{}", s.text());
+    // Kept for next time.
+    let again = App::new(s.app.env.clone(), None);
+    assert!(again.reply_above);
+    s.keys(":reply");
+    s.key(KeyCode::Enter);
+    assert!(order(&s), "{}", s.text());
+}
+
 #[test]
 fn history_shows_the_reply_and_copies_and_writes_it() {
     let mut s = Screen::new("history", 160, 40);
@@ -451,4 +644,238 @@ fn the_pointer_passing_over_redraws_nothing() {
     // With nothing under way the screen waits for a key, not on a short beat.
     s.settle();
     assert!(s.app.patience() > Duration::from_millis(200), "{:?}", s.app.patience());
+}
+
+/// A session run in `cwd`, filed as Claude Code files it.
+fn ran_in(s: &Screen, cwd: &std::path::Path, name: &str, more: &[serde_json::Value]) -> PathBuf {
+    let cwd = cwd.display().to_string();
+    let mut first = user("u1", None, &format!("work on {name}"));
+    first["cwd"] = json!(cwd);
+    let mut records = vec![first, assistant("a1", "u1", json!({"type": "text", "text": "Done."}))];
+    records.extend_from_slice(more);
+    let folder = crate::paths::encode_project(&cwd);
+    write_session(&s.base.join("claude/projects").join(folder), name, &records)
+}
+
+/// A repository with a session of its own, one in a worktree that is there and
+/// one in a worktree since removed.
+fn worktrees(s: &mut Screen) -> PathBuf {
+    let repo = s.base.join("app");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".claude/worktrees/spike")).unwrap();
+    ran_in(s, &repo, "own", &[]);
+    ran_in(s, &repo.join(".claude/worktrees/fix-lock"), "fixed", &[]);
+    ran_in(s, &repo.join(".claude/worktrees/spike"), "spiked", &[]);
+    s.keys("R");
+    s.settle();
+    repo
+}
+
+/// The names of the projects list's rows, a worktree's by its own.
+fn listed(s: &Screen) -> Vec<String> {
+    s.app
+        .project_rows()
+        .iter()
+        .map(|&i| {
+            let p = &s.app.projects[i];
+            match &p.worktree {
+                Some(w) => w.name.clone(),
+                None => p.label.rsplit('/').next().unwrap().to_string(),
+            }
+        })
+        .collect()
+}
+
+fn under_cursor(s: &Screen) -> String {
+    let p = s.app.selected_project().unwrap();
+    p.worktree.as_ref().map_or_else(|| p.label.rsplit('/').next().unwrap().to_string(), |w| w.name.clone())
+}
+
+#[test]
+fn worktrees_are_listed_under_their_repository_and_fold() {
+    let mut s = Screen::new("worktrees", 200, 40);
+    worktrees(&mut s);
+    // Newest first, as ever, and the worktrees with what they belong to.
+    assert_eq!(listed(&s)[0], "app");
+    let mut under = listed(&s)[1..3].to_vec();
+    under.sort();
+    assert_eq!((under, listed(&s).len()), (vec!["fix-lock".to_string(), "spike".to_string()], 4));
+    let shown = s.text();
+    for expected in ["⎇ spike", "⎇ fix-lock", "3 · 2 of them in worktrees", "removed  1 session", "▾"] {
+        assert!(shown.contains(expected), "{expected}: {shown}");
+    }
+    // The repository stands for all three, each saying where it is from.
+    assert_eq!(s.app.session_rows().len(), 3);
+    let row = s.row(s.find("work on spiked").1);
+    assert!(row.split('│').any(|cell| cell.contains("work on spiked") && cell.contains("⎇ spike  ")), "{row}");
+
+    // A worktree stands for its own.
+    s.keys("j");
+    assert_eq!(s.app.session_rows().len(), 1);
+    // Folding from inside goes to the repository.
+    s.keys("za");
+    assert_eq!((under_cursor(&s).as_str(), listed(&s).len(), s.app.session_rows().len()), ("app", 2, 3));
+    assert!(s.text().contains("▸ 2"), "{}", s.text());
+    // A filter looks into what is folded.
+    s.keys("/spike");
+    assert!(listed(&s).contains(&"spike".to_string()), "{:?}", listed(&s));
+    s.key(KeyCode::Esc);
+    assert_eq!(listed(&s).len(), 2);
+    // Kept for next time, and undone with a click on the mark.
+    let mut again = App::new(s.app.env.clone(), None);
+    while again.busy() {
+        again.poll();
+    }
+    assert_eq!(again.project_rows().len(), 2);
+    let (x, y) = s.find("▸ 2");
+    s.click(x, y);
+    assert_eq!(listed(&s).len(), 4);
+    s.keys("zM");
+    assert_eq!(listed(&s).len(), 2);
+    s.keys("zR");
+    assert_eq!(listed(&s).len(), 4);
+
+    // Apart, each is a project of its own, named with its repository.
+    s.keys(":worktrees apart");
+    s.key(KeyCode::Enter);
+    // The newest is a worktree's.
+    s.keys("gg");
+    let newest = under_cursor(&s);
+    assert_eq!(s.app.session_rows().len(), 1);
+    assert!(s.app.projects.iter().any(|p| p.label.ends_with("app ⎇ spike")));
+    assert!(!s.text().contains('▾'), "{}", s.text());
+    // Back together, the selection goes with it.
+    s.keys(":worktrees");
+    s.key(KeyCode::Enter);
+    assert_eq!(under_cursor(&s), newest);
+    assert!(s.text().contains('▾'), "{}", s.text());
+}
+
+#[test]
+fn a_repository_nothing_ran_in_holds_its_worktrees() {
+    let mut s = Screen::new("stand-in", 200, 40);
+    let repo = s.base.join("lib");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    ran_in(&s, &repo.join(".claude/worktrees/only"), "one", &[]);
+    s.keys("R");
+    s.settle();
+    assert_eq!(listed(&s)[..2], ["lib".to_string(), "only".to_string()]);
+    // It has no folder of Claude's: what is copied and opened is its own.
+    assert_eq!(s.app.selected_path().unwrap(), repo);
+    assert_eq!(s.app.session_rows().len(), 1);
+    assert!(!s.text().contains("folder    "), "{}", s.text());
+    s.keys(":worktrees apart");
+    s.key(KeyCode::Enter);
+    assert!(!listed(&s).contains(&"lib".to_string()), "{:?}", listed(&s));
+}
+
+#[test]
+fn a_removed_worktree_elsewhere_is_known_by_its_record() {
+    let mut s = Screen::new("sibling", 200, 40);
+    let repo = s.base.join("app");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    ran_in(&s, &repo, "own", &[]);
+    // Begun in the repository and moved: filed under the worktree, naming the
+    // repository first.
+    let beside = s.base.join("app-feature");
+    let entered = json!({"type": "worktree-state", "worktreeSession":
+        {"originalCwd": repo.display().to_string(), "worktreePath": beside.display().to_string()}});
+    let mut first = user("u1", None, "moved on");
+    first["cwd"] = json!(repo.display().to_string());
+    let folder = crate::paths::encode_project(&beside.display().to_string());
+    write_session(&s.base.join("claude/projects").join(folder), "moved", &[first, entered]);
+    s.keys("R");
+    s.settle();
+    assert_eq!(listed(&s)[..2], ["app".to_string(), "app-feature".to_string()], "{}", s.text());
+    let found = s.app.projects.iter().find(|p| p.worktree.is_some()).unwrap();
+    assert_eq!((found.cwd.as_deref(), found.gone), (Some(beside.display().to_string().as_str()), true));
+}
+
+#[test]
+fn a_removed_worktree_is_no_lost_project_and_copies_are_listed_once() {
+    let mut s = Screen::new("removed", 200, 40);
+    let repo = s.base.join("app");
+    fs::create_dir_all(repo.join(".claude/worktrees/spike")).unwrap();
+    fs::write(repo.join("CLAUDE.md"), "the same").unwrap();
+    fs::write(repo.join(".claude/worktrees/spike/CLAUDE.md"), "the same").unwrap();
+    worktrees(&mut s);
+    let instructions = |s: &Screen| s.app.memory.iter().filter(|i| i.name == "CLAUDE.md").count();
+    assert_eq!(instructions(&s), 1);
+    // One that differs on its branch is its own.
+    fs::write(repo.join(".claude/worktrees/spike/CLAUDE.md"), "not the same").unwrap();
+    s.keys("R");
+    s.settle();
+    assert_eq!(instructions(&s), 2);
+
+    s.keys("9");
+    let of = |kind| s.app.cleanup.iter().find(|c| c.kind == kind).map(|c| c.items.len());
+    assert_eq!(of(crate::cleanup::Kind::Worktree), Some(1), "{}", s.text());
+    // The forty of the made-up home, whose folder never was.
+    assert_eq!(of(crate::cleanup::Kind::Gone), Some(SESSIONS));
+
+    // One of a removed worktree is resumed from the repository.
+    s.keys("2/work on fixed");
+    s.key(KeyCode::Enter);
+    s.keys("Y");
+    let command = copied().pop().unwrap();
+    assert!(command.starts_with(&format!("cd '{}'", repo.display())), "{command}");
+}
+
+#[test]
+fn help_is_asked_for_by_name_and_topic() {
+    let mut s = Screen::new("help", 100, 24);
+    s.keys(":h");
+    s.key(KeyCode::Enter);
+    assert!(s.text().contains("MOVING") && !s.text().contains("COMMANDS"), "{}", s.text());
+    s.keys("G");
+    assert!(s.text().contains("COMMANDS") && s.text().contains(":about"), "{}", s.text());
+    s.keys("g");
+    assert!(s.text().contains("MOVING"), "{}", s.text());
+    s.keys("q:help cleanup");
+    s.key(KeyCode::Enter);
+    assert!(s.row(1).contains("help") && s.row(2).contains("CLEANUP"), "{}", s.text());
+    s.keys("q:help nonsense");
+    s.key(KeyCode::Enter);
+    assert!(s.app.popup.is_none() && s.row(23).contains("no help for nonsense"), "{}", s.row(23));
+    // Wide enough, the sections are side by side, none of them cut.
+    s.terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+    s.keys("?");
+    let (moving, looks) = (s.find("MOVING"), s.find("LOOKS"));
+    assert!(looks.0 > moving.0 + 40, "{}", s.text());
+    for section in ["WORKTREES", "CLEANUP", "IN A SESSION", "MOUSE", "COMMANDS", ":q", "read-only)", "or below"] {
+        s.find(section);
+    }
+}
+
+#[test]
+fn about_version_and_the_weather() {
+    let mut s = Screen::new("about", 110, 30);
+    s.keys(":about");
+    s.key(KeyCode::Enter);
+    let address = env!("CARGO_PKG_REPOSITORY");
+    assert!(s.text().contains(env!("CARGO_PKG_VERSION")) && s.text().contains("40 sessions"), "{}", s.text());
+    let (x, y) = s.find(address);
+    s.click(x + 3, y);
+    assert_eq!(copied(), [address]);
+    s.keys("y");
+    assert_eq!(copied(), [address, address]);
+    assert!(s.app.popup.is_none());
+
+    s.keys(":version");
+    s.key(KeyCode::Enter);
+    assert!(s.row(29).contains(&format!("claudeman {}", env!("CARGO_PKG_VERSION"))), "{}", s.row(29));
+
+    s.keys(":weather");
+    s.key(KeyCode::Enter);
+    let shown = s.text();
+    for expected in ["The weather is partly claudy today", "no sessions running", "0% chance"] {
+        assert!(shown.contains(expected), "{expected}: {shown}");
+    }
+    s.keys("j");
+    assert!(s.app.popup.is_none());
+    // Where there is no room for the sky, the words remain.
+    s.terminal = Terminal::new(TestBackend::new(44, 12)).unwrap();
+    s.keys(":weather");
+    s.key(KeyCode::Enter);
+    assert!(s.text().contains("partly claudy") && !s.text().contains("(___"), "{}", s.text());
 }

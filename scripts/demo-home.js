@@ -27,6 +27,15 @@ const HEAVY = {
   'Make Stripe webhooks idempotent': 7e6,
 }
 
+/** Sessions that ran in a git worktree of their repository, by its name. */
+const WORKTREES = {
+  'Stream CSV rate imports into Postgres with COPY': 'csv-copy',
+  'Rate limit per API key with a token bucket': 'limits',
+  'Partition the quotes table by month': 'by-month',
+}
+/** Of those, the ones not yet removed. */
+const STANDING = ['csv-copy']
+
 /** The session the screenshots open, and the word they search for. */
 export const FEATURED = 'Stop one slow carrier stalling every quote'
 export const SEARCHED = 'backpressure'
@@ -87,7 +96,9 @@ class Session {
   tool(name, input, output, result = {}, seconds = 3) {
     const id = `toolu_${uuid().slice(0, 18)}`
     this.reply({ type: 'tool_use', id, name, input })
-    this.push({ type: 'user', toolUseResult: result, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: output }] } }, seconds)
+    // As Claude Code does, an edit's result names the file.
+    const toolUseResult = result.structuredPatch || result.type === 'create' ? { filePath: input.file_path, structuredPatch: [], ...result } : result
+    this.push({ type: 'user', toolUseResult, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: output }] } }, seconds)
     for (const line of result.structuredPatch?.flatMap((hunk) => hunk.lines) ?? []) {
       if (line[0] === '+') this.added++
       if (line[0] === '-') this.removed++
@@ -281,7 +292,9 @@ export function makeDemoHome(home, livePids = []) {
   const cwdOf = (project) => join(home, project.dir)
 
   function keep(s, project, title, bytes) {
-    s.save(folder(project), title, bytes)
+    // Claude Code files a worktree's sessions apart, under where it made it.
+    const tree = WORKTREES[title]
+    s.save(folder(project) + (tree ? `--claude-worktrees-${tree}` : ''), title, bytes)
     history.push(...s.prompts.map((p) => ({ ...p })))
   }
 
@@ -301,7 +314,10 @@ export function makeDemoHome(home, livePids = []) {
 
   let running
   for (const { project, title, quick, age } of titled) {
-    const s = ordinary(project, cwdOf(project), title, quick)
+    const tree = WORKTREES[title]
+    const cwd = tree ? join(cwdOf(project), '.claude/worktrees', tree) : cwdOf(project)
+    if (STANDING.includes(tree)) mkdirSync(cwd, { recursive: true })
+    const s = ordinary(project, cwd, title, quick)
     // The newest of the second project is still at work.
     const busy = !running && project === PROJECTS[1]
     s.endAt(busy ? now - 3 * 60e3 : dated(age, now))
@@ -332,7 +348,14 @@ export function makeDemoHome(home, livePids = []) {
   }
 
   for (const [dir, files, size] of [['shell-snapshots', 14, 90_000], ['debug', 30, 320_000], ['paste-cache', 60, 9_000], ['plugins/cache/official', 180, 24_000]]) {
-    for (let n = 0; n < files; n++) write(join(claude, dir, `${uuid()}.txt`), 'x'.repeat(between(size / 4, size)))
+    for (let n = 0; n < files; n++) write(join(claude, dir, `${uuid()}.txt`), 'x'.repeat(between(size / 4, size)), now - between(1, 90) * DAY)
+  }
+  // Rewind copies of a few sessions that are no longer there.
+  for (let n = 0; n < 9; n++) {
+    const dir = join(claude, 'file-history', uuid())
+    const when = now - between(40, 150) * DAY
+    for (let copy = between(2, 9); copy > 0; copy--) write(join(dir, `${uuid().slice(0, 16)}@v1`), 'x'.repeat(between(4_000, 60_000)), when)
+    utimesSync(dir, new Date(when), new Date(when))
   }
   // The featured one has just answered; the other is working.
   for (const [i, [session, status]] of [[main, 'idle'], [running, 'busy']].entries()) {

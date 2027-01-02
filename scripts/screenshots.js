@@ -79,7 +79,7 @@ try {
   await tmux('set-option', '-t', 'shots', 'status', 'off')
   await tmux('resize-window', '-t', 'shots', '-x', String(COLUMNS), '-y', String(ROWS))
 
-  await until('projects · 8')
+  await until('projects · 11')
   // The newest project comes first, and the tour opens its newest session.
   await shot('projects', 'tern/quotes', 3)
   await press('Enter')
@@ -97,6 +97,8 @@ try {
   await shot('config', 'configuration', 2.5)
   await press('3')
   await shot('memory', 'memory & instructions', 2.5)
+  await press('9', 'l', 'j')
+  await shot('cleanup', 'over 90 days old', 3.5)
   await press('7')
   await shot('stats', 'activity', 4)
   await press('t')
